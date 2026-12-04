@@ -135,15 +135,28 @@ interface ImageAuth {
 
 // Fallback is decided by stored-credential presence, not by whether a token
 // resolved: OMP's auth storage returns undefined for a failed refresh, which
-// must not silently switch to another account. getOAuthAccess also ignores
-// env and API-key credentials, so only OAuth logins are ever used.
+// must not silently switch to another account. Use only OAuth-specific lookups.
 async function resolveImageAuth(registry: ExtensionContext["modelRegistry"], sessionId: string, signal?: AbortSignal): Promise<ImageAuth> {
-	const storage = registry.authStorage;
+	const storage = registry.authStorage as
+		| { oauth: {
+			accounts(provider: string, sessionId: string): readonly unknown[];
+			access(provider: string, sessionId: string, options: { signal?: AbortSignal }): Promise<{ accessToken: string } | undefined>;
+		} }
+		| {
+			listOAuthAccounts(provider: string, sessionId: string): readonly unknown[];
+			getOAuthAccess(provider: string, sessionId: string, options: { signal?: AbortSignal }): Promise<{ accessToken: string } | undefined>;
+		};
 	for (const provider of [IMAGE_AUTH_PROVIDER, LEGACY_PROVIDER] as const) {
-		if (storage.listOAuthAccounts(provider, sessionId).length === 0) continue;
+		const accounts = "oauth" in storage
+			? storage.oauth.accounts(provider, sessionId)
+			: storage.listOAuthAccounts(provider, sessionId);
+		if (accounts.length === 0) continue;
 		let token: string | undefined;
 		try {
-			token = (await storage.getOAuthAccess(provider, sessionId, { signal }))?.accessToken;
+			const access = "oauth" in storage
+				? await storage.oauth.access(provider, sessionId, { signal })
+				: await storage.getOAuthAccess(provider, sessionId, { signal });
+			token = access?.accessToken;
 		} catch { /* reported below without exposing the cause */ }
 		if (!token) {
 			throw new Error(`Image authentication failed for ${provider}. Run /login ${IMAGE_AUTH_PROVIDER} again. No alternate account was used.`);

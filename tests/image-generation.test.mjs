@@ -405,6 +405,48 @@ test("a stored image login that cannot refresh never falls back to another accou
   assert.deepEqual(lookups, [IMAGE_AUTH_PROVIDER]);
 });
 
+test("nested OMP OAuth storage preserves account selection and tool cancellation context", async (t) => {
+  for (const [name, preferredToken, provider] of [
+    ["preferred account generates", jwt(), IMAGE_AUTH_PROVIDER],
+    ["absent preferred account uses the legacy login", undefined, "openai-codex"],
+    ["unusable preferred account blocks fallback", null, undefined],
+    ["preferred refresh error blocks fallback", new Error("refresh failed"), undefined],
+  ]) {
+    await t.test(name, async t => {
+      const h = await harness(t, () => sseResponse());
+      const ctx = context(h.cwd);
+      const signal = new AbortController().signal;
+      const accounts = [];
+      const access = [];
+      const legacy = authStorage({ [IMAGE_AUTH_PROVIDER]: preferredToken, "openai-codex": jwt() });
+      ctx.modelRegistry.authStorage = { oauth: {
+        accounts(provider, sessionId) {
+          accounts.push([provider, sessionId]);
+          return legacy.listOAuthAccounts(provider);
+        },
+        access(provider, sessionId, options) {
+          access.push([provider, sessionId, options.signal]);
+          return legacy.getOAuthAccess(provider);
+        },
+      } };
+      if (provider) {
+        const result = await h.run({}, signal, undefined, ctx);
+        assert.equal(result.details.provider, provider);
+        assert.equal(result.content.find(part => part.type === "image")?.data, PNG.toString("base64"));
+        assert.equal(h.calls.length, 1);
+      } else {
+        await assert.rejects(h.run({}, signal, undefined, ctx),
+          /Image authentication failed for codex-images.*No alternate account was used/);
+        assert.equal(h.calls.length, 0);
+      }
+      assert.deepEqual(accounts, preferredToken === undefined
+        ? [[IMAGE_AUTH_PROVIDER, "session-1"], ["openai-codex", "session-1"]]
+        : [[IMAGE_AUTH_PROVIDER, "session-1"]]);
+      assert.deepEqual(access, [[provider ?? IMAGE_AUTH_PROVIDER, "session-1", signal]]);
+    });
+  }
+});
+
 test("tool rejects missing auth and non-JWT API keys before a request", async (t) => {
   for (const [name, byProvider] of [["missing", {}], ["api key", { "openai-codex": "test-only-paid-key" }]]) {
     await t.test(name, async t => {
