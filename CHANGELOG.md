@@ -22,7 +22,7 @@
 
 - Connect package-only upstream history at a documented selected baseline and add the upstream update procedure, preserving the OMP implementation and existing commits.
 - Sync with upstream `pi-codex-image-gen` 0.1.15 (`033515f`), including unreleased artifact work, keeping the OMP package identity, `@oh-my-pi` APIs, `~/.omp` configuration, and package version. Upstream's Pi-specific version baseline and install telemetry are not imported.
-- Use `gpt-6-astra` as the default Codex image-routing model instead of `gpt-5.5`. Preserve explicit tool/configuration overrides and backend-selected image rendering.
+- Use `gpt-6.2-sol` as the default Codex image-routing model. Preserve explicit tool/configuration overrides and backend-selected image rendering.
 
 ### Imported upstream release history (`pi-codex-image-gen` 0.1.13–0.1.15)
 

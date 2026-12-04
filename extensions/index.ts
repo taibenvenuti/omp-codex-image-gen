@@ -25,7 +25,7 @@ import { ARTIFACT_ENTRY, RESERVATION_ENTRY, artifactRecord, artifactReservation,
 
 const PACKAGE_NAME = "omp-codex-image-gen";
 const LEGACY_PROVIDER = "openai-codex";
-const DEFAULT_MODEL = "gpt-6-astra";
+const DEFAULT_MODEL = "gpt-6.2-sol";
 const CODEX_RESPONSES_URL = "https://chatgpt.com/backend-api/codex/responses";
 const DEFAULT_SAVE_MODE = "global";
 const OPENAI_BETA_HEADER = "responses=experimental";

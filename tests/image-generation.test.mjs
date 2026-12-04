@@ -185,9 +185,9 @@ test("tool defaults to GPT-6 Astra while leaving image model selection to Codex"
   const updates = [];
   const result = await tool.execute("call", { prompt: "test", save: "none" }, undefined,
     (update) => updates.push(update), context(cwd));
-  assert.equal(body.model, "gpt-6-astra");
-  assert.equal(result.details.model, "gpt-6-astra");
-  assert.ok(updates.every(update => update.details.model === "gpt-6-astra"));
+  assert.equal(body.model, "gpt-6.2-sol");
+  assert.equal(result.details.model, "gpt-6.2-sol");
+  assert.ok(updates.every(update => update.details.model === "gpt-6.2-sol"));
   assert.deepEqual(body.tools, [{ type: "image_generation", output_format: "png" }]);
   assert.equal(result.details.backendImageModel, "unknown");
 });
@@ -318,7 +318,7 @@ test("tool sends an honest OMP User-Agent, blocks redirects, and retains the sub
   assert.ok(h.calls[0].signal instanceof AbortSignal);
 });
 
-test("owned image OAuth uses the Astra default and preserves config and per-call routing overrides", async (t) => {
+test("owned image OAuth uses the Sol 6.2 default and preserves config and per-call routing overrides", async (t) => {
   const h = await harness(t, () => sseResponse());
   isolateAgentDir(t, h.cwd);
   const ctx = keys(context(h.cwd), { [IMAGE_AUTH_PROVIDER]: jwt() });
@@ -330,9 +330,9 @@ test("owned image OAuth uses the Astra default and preserves config and per-call
   const configuredResult = await h.run({}, undefined, undefined, ctx);
   const explicitResult = await h.run({ model: "gpt-5.5" }, undefined, undefined, ctx);
   assert.deepEqual(h.calls.map(call => JSON.parse(call.body).model),
-    ["gpt-6-astra", "gpt-6.1-sol", "gpt-5.5"]);
+    ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-5.5"]);
   assert.deepEqual([defaultResult, configuredResult, explicitResult].map(result => result.details.model),
-    ["gpt-6-astra", "gpt-6.1-sol", "gpt-5.5"]);
+    ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-5.5"]);
   assert.ok([defaultResult, configuredResult, explicitResult].every(result =>
     result.details.provider === IMAGE_AUTH_PROVIDER && result.details.backendImageModel === "unknown"));
 });

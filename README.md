@@ -43,7 +43,7 @@ Select **ChatGPT Plus/Pro (Codex)**, or run `/login codex-images` (see [Authenti
 Generate a pixel-art sword icon with a blue blade and gold hilt.
 ```
 
-OMP invokes `codex_generate_image` with your prompt, optionally includes up to five local or recent conversation images for editing, streams the response from the Codex backend, and saves the resulting image according to the save mode. The `model` parameter controls the Codex routing model (default `gpt-6-astra`), not the image model. The backend selects the image model; `backendImageModel` is `"unknown"` unless the response explicitly reports an image model.
+OMP invokes `codex_generate_image` with your prompt, optionally includes up to five local or recent conversation images for editing, streams the response from the Codex backend, and saves the resulting image according to the save mode. The `model` parameter controls the Codex routing model (default `gpt-6.2-sol`), not the image model. The backend selects the image model; `backendImageModel` is `"unknown"` unless the response explicitly reports an image model.
 
 The tool reports generation stages and the backend's returned size, quality, background, and format in `details.reportedImage`. These are server-reported values, not guarantees inferred from the prompt. `details.byteCount` records decoded bytes; `details.generationDurationMs` records elapsed generation/save time. Check the actual image before using it, especially for exact dimensions or alpha transparency.
 
@@ -128,7 +128,7 @@ Project configuration overrides global configuration for trusted projects.
 {
   "save": "global",
   "saveDir": "~/Pictures/generated",
-  "model": "gpt-6-astra"
+  "model": "gpt-6.2-sol"
 }
 ```
 
@@ -136,7 +136,7 @@ Project configuration overrides global configuration for trusted projects.
 | --- | --- | --- | --- |
 | `save` | string | `"global"` | `none`, `project`, `global`, or `custom` |
 | `saveDir` | string | — | Directory used by `custom` mode |
-| `model` | string | `"gpt-6-astra"` | Codex routing model, not the backend image model |
+| `model` | string | `"gpt-6.2-sol"` | Codex routing model, not the backend image model |
 
 Environment overrides:
 
@@ -159,7 +159,7 @@ Both generation entry points accept these parameters.
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
 | `prompt` | string | ✅ | The image generation prompt. |
-| `model` | string | — | Override the Codex routing model. Defaults to config or `gpt-6-astra`. |
+| `model` | string | — | Override the Codex routing model. Defaults to config or `gpt-6.2-sol`. |
 | `outputFormat` | string | — | `png` (default), `jpeg`, or `webp`. |
 | `save` | string | — | Override save mode for this call. |
 | `saveDir` | string | — | Directory when `save=custom`. Relative paths resolve under CWD. |
@@ -169,7 +169,7 @@ Both generation entry points accept these parameters.
 ## How it works
 
 1. Resolves package-owned `codex-images` OAuth via OMP, or falls back to available `openai-codex` OAuth.
-2. Sends a request to the Codex Responses endpoint and routing model (default `gpt-6-astra`) with the `image_generation` tool enabled.
+2. Sends a request to the Codex Responses endpoint and routing model (default `gpt-6.2-sol`) with the `image_generation` tool enabled.
 3. For edits, attaches the selected local or conversation images to the request.
 4. The backend selects an image model to generate or edit the image.
 5. Parses the SSE stream and strictly validates the returned base64 and image format.
