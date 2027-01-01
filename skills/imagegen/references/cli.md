@@ -75,14 +75,16 @@ python "$IMAGE_GEN" edit \
 
 `gpt-image-2` is the default model for new CLI fallback work.
 
-For explicit Images 2.5 requests, use `--model gpt-image-2.5-flare` or `--model gpt-image-2.5-sunburst`. Their `2026-09-08` snapshots are also supported. Both accept `--quality xhigh` and `--quality max`, and the flexible size constraints below, including `1536x864`. Sizes above `2560x1440` are experimental. Leave 2.5 `--input-fidelity` unset; support is not verified. These options do not apply to the OMP tool.
+For explicitly requested Images 2.6, use `--model gpt-image-2.6-flare` for quick iterations or `--model gpt-image-2.6-sunburst` for fine detail. `gpt-image-2.5-flare`, `gpt-image-2.5-sunburst` and their `2026-09-08` snapshots also accept `--quality xhigh` or `--quality max` and flexible sizes such as `1536x864`. Sizes above `2560x1440` are experimental for 2.5. Omit `--input-fidelity` for GPT Image 2 and later. These model IDs are not OMP routing models.
+
+For Flare and Sunburst, `--complexity low|medium|high` controls planning separately from rendering quality. Use a current OpenAI Python SDK. The CLI outputs PNG, JPEG or WebP, not GIF or SVG.
 
 - Use `--quality low` for fast drafts, thumbnails, and quick iterations.
 - Use `--quality medium`, `--quality high`, or `--quality auto` for final assets, dense text, diagrams, identity-sensitive edits, and high-resolution outputs.
 - Square images are typically fastest. Use `--size 1024x1024` for quick square drafts.
 - If the user asks for 4K-style output, use `--size 3840x2160` for landscape or `--size 2160x3840` for portrait.
 - Do not pass `--input-fidelity` with `gpt-image-2`; this model always uses high fidelity for image inputs.
-- `gpt-image-2` supports `--background transparent` in preview with PNG or WebP. Confirm the separately billed API fallback before switching from the OMP tool's chroma-key path.
+- `gpt-image-2` supports `--background transparent` in preview with PNG or WebP. Confirm the separately billed API fallback before switching from the OMP subscription tool.
 
 Popular `gpt-image-2` sizes:
 - `1024x1024`
@@ -144,7 +146,7 @@ python "$IMAGE_GEN" generate \
   --out output/imagegen/product-cutout.png
 ```
 
-The older-model example above remains available when explicitly requested. Prefer `--model gpt-image-2` for native transparency preview. Explain that this API fallback requires an API key and separate billing; the OMP tool still uses chroma-key removal.
+The older-model example above remains available when explicitly requested. Prefer `--model gpt-image-2` for native transparency preview. Explain that this API fallback requires an API key and separate billing; OMP supports native transparency without this fallback.
 
 ## Quality, input fidelity, and masks (CLI fallback only)
 These are explicit CLI controls. They are not OMP `codex_generate_image` tool arguments.
@@ -233,13 +235,13 @@ Notes:
 - For many requested deliverable assets, provide one prompt/job per distinct asset and use semantic filenames when possible.
 
 ## CLI notes
-- Supported sizes depend on the model. GPT Image 2 and 2.5 (including the documented snapshots) support flexible constrained sizes; older GPT Image models support `1024x1024`, `1536x1024`, `1024x1536`, or `auto`.
+- Supported sizes depend on the model. GPT Image 2, 2.5, and 2.6 (including the documented snapshots) support flexible constrained sizes; older GPT Image models support `1024x1024`, `1536x1024`, `1024x1536`, or `auto`.
 - Native transparent CLI outputs require `output_format` to be `png` or `webp`. GPT Image 2 support is in preview.
-- `--prompt-file`, `--output-compression`, `--moderation`, `--max-attempts`, `--fail-fast`, `--force`, and `--no-augment` are supported.
+- `--prompt-file`, `--output-compression`, `--moderation`, `--max-attempts`, `--fail-fast`, `--force`, and `--no-augment` are supported. Batch jobs make one attempt per image by default. Opt in to retries only if duplicate charges are acceptable.
 - This CLI is intended for GPT Image models. Do not assume older non-GPT image-model behavior applies here.
 
 ## See also
 - API parameter quick reference for fallback CLI mode: `references/image-api.md`
 - Prompt examples shared across both top-level modes: `references/sample-prompts.md`
 - Network/sandbox notes for fallback CLI mode: `references/codex-network.md`
-- Built-in-first transparent image workflow: `SKILL.md` and `scripts/remove_chroma_key.py`
+- Built-in-first transparent image workflow: `SKILL.md`

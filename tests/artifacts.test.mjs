@@ -2,10 +2,10 @@ import assert from "node:assert/strict";
 import { mkdtemp, readFile, readdir, rm, stat, symlink, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import { type } from "@oh-my-pi/omptype";
 import imageExtension from "../.test-dist/extensions/index.js";
+import { admitGeneration } from "../.test-dist/src/admission.js";
 import { ARTIFACT_ENTRY, RESERVATION_ENTRY, artifactRecord, readArtifactManifest, reserveArtifact } from "../.test-dist/src/artifacts.js";
 
 const PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64");
@@ -64,6 +64,7 @@ async function fixture(t) {
   const sent = [];
   imageExtension({
     arktype: type,
+    on() {},
     registerProvider() {},
     registerTool(tool) { tools[tool.name] = tool; },
     registerCommand(name, command) { commands[name] = command; },
@@ -98,6 +99,27 @@ async function fixture(t) {
   };
 }
 
+test("queued artifacts cannot follow navigation to another branch or session", async t => {
+  const h = await fixture(t);
+  const signal = new AbortController().signal;
+  for (const change of ["branch", "session"]) {
+    const first = await admitGeneration("account", signal);
+    const second = await admitGeneration("account", signal);
+    h.state.branch = [{ id: "original" }];
+    const pending = Array.from({ length: 8 }, () => h.run("codex_generate_image_artifact"));
+    // A rejected ninth waiter proves the earlier calls are queued before navigation.
+    await assert.rejects(h.run("codex_generate_image_artifact"), /queue is full/);
+    if (change === "branch") h.state.branch = [{ id: "other" }];
+    else h.state.sessionId = "session-2";
+    first();
+    second();
+    await Promise.all(pending.map(call => assert.rejects(call, /session or branch changed/)));
+    assert.deepEqual(h.reservations(), []);
+    assert.deepEqual(await h.leftovers(), []);
+    assert.equal(h.requests.length, 0);
+  }
+});
+
 for (const [format, bytes, suffix] of [["png", PNG, "png"], ["jpeg", JPEG, "jpg"], ["webp", WEBP, "webp"]]) {
   test(`artifact tool returns ${format} metadata and a private original, never image bytes`, async t => {
     const h = await fixture(t);
@@ -113,6 +135,47 @@ for (const [format, bytes, suffix] of [["png", PNG, "png"], ["jpeg", JPEG, "jpg"
     assert.equal(h.artifacts()[0].data.artifact.path, artifact.path);
   });
 }
+
+test("Responses artifacts recover the actual format from a mismatched reservation", async t => {
+  const h = await fixture(t);
+  const { details } = await h.run("codex_generate_image_artifact", { outputFormat: "webp", background: "transparent" });
+  assert.equal(h.requests[0].tools[0].background, "transparent");
+  assert.equal(details.artifact.mimeType, "image/png");
+  assert.ok(details.artifact.path.endsWith(".png"));
+  assert.equal(details.requestedImage.outputFormat, "webp");
+  assert.equal(details.measuredImage.outputFormat, "png");
+  assert.match(details.imageWarning, /Requested webp.*returned png/);
+  const reservation = h.reservations()[0].data;
+  assert.equal(reservation.mimeType, "image/webp");
+  const recovered = await readArtifactManifest(reservation);
+  assert.deepEqual(recovered.artifact, details.artifact);
+  assert.deepEqual(await readFile(recovered.artifact.path), PNG);
+  await assert.rejects(stat(reservation.path), { code: "ENOENT" });
+  assert.equal(h.requests.length, 1);
+});
+
+test("Images artifacts feed dedicated edits without losing original bytes", async t => {
+  const h = await fixture(t);
+  h.state.handler = () => Response.json({ data: [{ b64_json: PNG.toString("base64"), generation_id: "gen-native" }] });
+  const params = { transport: "images", background: "transparent" };
+  const { details } = await h.run("codex_generate_image_artifact", params);
+  assert.equal(details.transport, "codex-images");
+  assert.equal(h.requests[0].background, "transparent");
+  assert.deepEqual(await readFile(details.artifact.path), PNG);
+  await h.run("codex_generate_image_artifact", { ...params, referencedImagePaths: [details.artifact.path] });
+  assert.deepEqual(h.requests[1].images, [{ image_url: `data:image/png;base64,${PNG.toString("base64")}` }]);
+  assert.equal(h.artifacts().length, 2);
+});
+
+test("inspection failure keeps a recoverable original without fabricating pixels", async t => {
+  const h = await fixture(t);
+  h.state.handler = () => imageResponse(PNG.subarray(0, 8));
+  const { details } = await h.run("codex_generate_image_artifact");
+  assert.equal(details.measuredImage, undefined);
+  assert.match(details.imageWarning, /unverified/);
+  assert.deepEqual(await readFile(details.artifact.path), PNG.subarray(0, 8));
+  assert.equal(h.requests.length, 1);
+});
 
 test("inline tool returns the image and records no artifact", async t => {
   const h = await fixture(t);
@@ -177,6 +240,7 @@ test("/image-artifacts lists and recent edits recover originals by branch", asyn
   const fresh = [];
   imageExtension({
     arktype: type,
+    on() {},
     registerProvider() {}, registerTool() {}, appendEntry() {}, sendMessage: message => fresh.push(message),
     registerCommand: (name, command) => { if (name === "image-artifacts") fresh.command = command; },
   });
@@ -195,6 +259,32 @@ test("/image-artifacts lists and recent edits recover originals by branch", asyn
   assert.equal(h.requests.length, 2);
 });
 
+test("artifact list pages are branch-bound, metadata-only, and reflect missing originals", async t => {
+  const h = await fixture(t);
+  const list = "codex_list_image_artifacts";
+  const first = await h.run("codex_generate_image_artifact");
+  const second = await h.run("codex_generate_image_artifact");
+  const page = await h.run(list, { limit: 1 });
+  assert.equal(page.details.total, 2);
+  assert.equal(page.details.nextOffset, 1);
+  assert.deepEqual(page.details.artifacts, [
+    { artifact: first.details.artifact, toolCallId: "call-1", availability: "present" },
+  ]);
+  assert.equal(JSON.stringify(page).includes(PNG.toString("base64")), false);
+  const cursor = { offset: page.details.nextOffset, revision: page.details.revision };
+  await assert.rejects(h.run(list, { offset: 1 }), /revision/);
+  await unlink(second.details.artifact.path);
+  const last = await h.run(list, cursor);
+  assert.deepEqual(last.details.artifacts, [
+    { artifact: second.details.artifact, toolCallId: "call-2", availability: "missing" },
+  ]);
+  assert.equal(last.details.nextOffset, undefined);
+  h.state.branch = [];
+  await assert.rejects(h.run(list, cursor), /restart/);
+  assert.deepEqual((await h.run(list)).details.artifacts, []);
+  assert.equal(h.requests.length, 2);
+});
+
 test("a reservation whose result was never attached recovers from its manifest", async t => {
   const h = await fixture(t);
   const pending = await reserveArtifact("png");
@@ -205,6 +295,9 @@ test("a reservation whose result was never attached recovers from its manifest",
     type: "custom", customType: RESERVATION_ENTRY, id: "entry-1",
     data: { path: pending.path, mimeType: "image/png", toolCallId: "interrupted" },
   }];
+  const list = await h.run("codex_list_image_artifacts");
+  assert.deepEqual(list.details.artifacts, [{ artifact, toolCallId: "interrupted", availability: "present" }]);
+  assert.equal(h.requests.length, 0);
   await h.run("codex_generate_image_artifact", { numLastImagesToInclude: 1 });
   assert.equal(h.requests[0].input[0].content[1].image_url, `data:image/png;base64,${PNG.toString("base64")}`);
 });
@@ -227,10 +320,15 @@ for (const failure of ["quota", "connection", "incomplete"]) {
 test("cancelling a stalled artifact stream cleans its reservation but keeps the recovery anchor", async t => {
   const h = await fixture(t);
   let cancelled = false;
-  h.state.handler = () => new Response(new ReadableStream({ start() {}, cancel() { cancelled = true; } }));
+  let notifyRead;
+  const reading = new Promise(resolve => { notifyRead = resolve; });
+  h.state.handler = () => new Response(new ReadableStream({
+    pull() { notifyRead(); },
+    cancel() { cancelled = true; },
+  }, { highWaterMark: 0 }));
   const controller = new AbortController();
   const running = h.run("codex_generate_image_artifact", {}, controller.signal);
-  while (h.requests.length === 0) await delay(5);
+  await reading;
   controller.abort();
   await assert.rejects(running);
   assert.equal(cancelled, true);

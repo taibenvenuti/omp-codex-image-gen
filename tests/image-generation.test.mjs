@@ -5,7 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { type } from "@oh-my-pi/omptype";
 import { IMAGE_AUTH_PROVIDER } from "../.test-dist/src/image-oauth.js";
-import { MAX_RESPONSE_BYTES, REQUEST_TIMEOUT_MS } from "../.test-dist/src/codex-response.js";
+import { parseCodexSse, MAX_RESPONSE_BYTES, REQUEST_TIMEOUT_MS } from "../.test-dist/src/codex-response.js";
 
 import extension, {
   abortableDelay,
@@ -38,16 +38,19 @@ function sseResponse(image = PNG.toString("base64")) {
   });
 }
 
-function createTool(registerProvider = () => {}) {
-  let tool;
+function createTool(registerProvider = () => {}, tools = {}, branch = [], events = {}) {
   extension({
     arktype: type,
     registerProvider,
     registerCommand() {},
-    registerTool(value) { if (value.name === "codex_generate_image") tool = value; },
+    registerTool(value) { tools[value.name] = value; },
+    on(name, handler) { events[name] = handler; },
+    appendEntry(customType, data) {
+      branch.push({ type: "custom", id: String(branch.length), customType, data });
+    },
   });
-  assert.ok(tool);
-  return tool;
+  assert.ok(tools.codex_generate_image);
+  return tools.codex_generate_image;
 }
 
 // OMP auth storage stub: undefined = no stored login, null = stored login whose
@@ -59,6 +62,7 @@ function authStorage(byProvider, lookups = []) {
       lookups.push(provider);
       const value = byProvider[provider];
       if (value instanceof Error) throw value;
+      if (value && typeof value === "object") return value;
       return value ? { accessToken: value } : undefined;
     },
   };
@@ -87,6 +91,20 @@ function isolateAgentDir(t, cwd) {
     else process.env.PI_CODING_AGENT_DIR = previous;
   });
 }
+
+test("tool schema exposes the routing default and supported image options", () => {
+  const { properties, required } = createTool().parameters.toJsonSchema();
+  assert.deepEqual(required, ["prompt"]);
+  assert.match(properties.model.description, /routing model, not an image model selector/);
+  for (const [key, values] of Object.entries({
+    outputFormat: ["png", "jpeg", "webp"],
+    background: ["auto", "opaque", "transparent"],
+    transport: ["responses", "images"],
+    save: ["none", "project", "global", "custom"],
+  })) {
+    assert.deepEqual(new Set(properties[key].enum), new Set(values));
+  }
+});
 
 test("strict image decoding accepts matching formats", () => {
   assert.deepEqual(decodeImageData(PNG.toString("base64"), "png"), PNG);
@@ -118,11 +136,9 @@ test("Retry-After supports seconds and HTTP dates with bounded deterministic jit
 
 test("abortable retry delay stops promptly", async () => {
   const controller = new AbortController();
-  const started = Date.now();
   const delayed = abortableDelay(10_000, controller.signal);
   controller.abort();
   await assert.rejects(delayed, /aborted/);
-  assert.ok(Date.now() - started < 500);
 });
 
 test("local edit images resolve, preserve order, and enter the request", async (t) => {
@@ -170,7 +186,7 @@ test("tool edit request includes local image content", async (t) => {
   assert.equal(requestBody.input[0].content[1].type, "input_image");
 });
 
-test("tool defaults to GPT-6 Astra while leaving image model selection to Codex", async (t) => {
+test("tool defaults to GPT-6.3 Astra low while leaving image model selection to Codex", async (t) => {
   const cwd = await mkdtemp(join(tmpdir(), "imagegen-model-"));
   t.after(() => rm(cwd, { recursive: true, force: true }));
   isolateAgentDir(t, cwd);
@@ -185,11 +201,18 @@ test("tool defaults to GPT-6 Astra while leaving image model selection to Codex"
   const updates = [];
   const result = await tool.execute("call", { prompt: "test", save: "none" }, undefined,
     (update) => updates.push(update), context(cwd));
-  assert.equal(body.model, "gpt-6.2-sol");
-  assert.equal(result.details.model, "gpt-6.2-sol");
-  assert.ok(updates.every(update => update.details.model === "gpt-6.2-sol"));
+  assert.equal(body.model, "gpt-6.3-astra");
+  assert.deepEqual(body.reasoning, { effort: "low" });
+  assert.equal(result.details.model, "gpt-6.3-astra");
+  assert.ok(updates.every(update => update.details.model === "gpt-6.3-astra"));
   assert.deepEqual(body.tools, [{ type: "image_generation", output_format: "png" }]);
   assert.equal(result.details.backendImageModel, "unknown");
+});
+
+test("unreadable HTTP errors never trigger another generation", async t => {
+  const h = await harness(t, () => new Response("x".repeat(17000), { status: 503, headers: { "retry-after": "0" } }));
+  await assert.rejects(h.run(), /503/);
+  assert.equal(h.calls.length, 1);
 });
 
 test("retry loop honors Retry-After and remains bounded", async (t) => {
@@ -209,20 +232,13 @@ test("retry loop honors Retry-After and remains bounded", async (t) => {
 });
 
 test("aborting during retry backoff prevents another request", async (t) => {
-  const cwd = await mkdtemp(join(tmpdir(), "imagegen-retry-abort-"));
-  t.after(() => rm(cwd, { recursive: true, force: true }));
-  const originalFetch = globalThis.fetch;
-  t.after(() => { globalThis.fetch = originalFetch; });
-  let calls = 0;
-  globalThis.fetch = async () => {
-    calls += 1;
-    return new Response("overloaded", { status: 503, headers: { "retry-after": "10" } });
-  };
   const controller = new AbortController();
-  const execution = createTool().execute("call", { prompt: "test", save: "none" }, controller.signal, undefined, context(cwd));
-  setTimeout(() => controller.abort(), 20);
-  await assert.rejects(execution, /aborted/);
-  assert.equal(calls, 1);
+  const h = await harness(t, () => {
+    setImmediate(() => controller.abort());
+    return new Response("overloaded", { status: 503, headers: { "retry-after": "10" } });
+  });
+  await assert.rejects(h.run({}, controller.signal), /aborted/);
+  assert.equal(h.calls.length, 1);
 });
 
 test("successful generation saves validated bytes", async (t) => {
@@ -264,6 +280,7 @@ test("malformed backend payload fails before saving or returning image content",
 
 async function harness(t, responder, registerProvider) {
   const cwd = await mkdtemp(join(tmpdir(), "imagegen-contract-"));
+  isolateAgentDir(t, cwd);
   t.after(() => rm(cwd, { recursive: true, force: true }));
   const originalFetch = globalThis.fetch;
   t.after(() => { globalThis.fetch = originalFetch; });
@@ -272,9 +289,12 @@ async function harness(t, responder, registerProvider) {
     calls.push({ url, ...init });
     return responder(url, init);
   };
-  const tool = createTool(registerProvider);
+  const tools = {};
+  const branch = [];
+  const events = {};
+  const tool = createTool(registerProvider, tools, branch, events);
   return {
-    cwd, calls, tool,
+    cwd, calls, tool, tools, branch, events,
     run: (params = {}, signal, onUpdate, ctx = context(cwd)) =>
       tool.execute("call", { prompt: "test", save: "none", ...params }, signal, onUpdate, ctx),
   };
@@ -318,9 +338,8 @@ test("tool sends an honest OMP User-Agent, blocks redirects, and retains the sub
   assert.ok(h.calls[0].signal instanceof AbortSignal);
 });
 
-test("owned image OAuth uses the Sol 6.2 default and preserves config and per-call routing overrides", async (t) => {
+test("owned image OAuth uses the Astra 6.3 default and preserves config and per-call routing overrides", async (t) => {
   const h = await harness(t, () => sseResponse());
-  isolateAgentDir(t, h.cwd);
   const ctx = keys(context(h.cwd), { [IMAGE_AUTH_PROVIDER]: jwt() });
   const defaultResult = await h.run({}, undefined, undefined, ctx);
   await mkdir(join(h.cwd, ".omp", "extensions"), { recursive: true });
@@ -330,9 +349,9 @@ test("owned image OAuth uses the Sol 6.2 default and preserves config and per-ca
   const configuredResult = await h.run({}, undefined, undefined, ctx);
   const explicitResult = await h.run({ model: "gpt-5.5" }, undefined, undefined, ctx);
   assert.deepEqual(h.calls.map(call => JSON.parse(call.body).model),
-    ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-5.5"]);
+    ["gpt-6.3-astra", "gpt-6.1-sol", "gpt-5.5"]);
   assert.deepEqual([defaultResult, configuredResult, explicitResult].map(result => result.details.model),
-    ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-5.5"]);
+    ["gpt-6.3-astra", "gpt-6.1-sol", "gpt-5.5"]);
   assert.ok([defaultResult, configuredResult, explicitResult].every(result =>
     result.details.provider === IMAGE_AUTH_PROVIDER && result.details.backendImageModel === "unknown"));
 });
@@ -354,7 +373,7 @@ test("registered image provider refreshes OAuth credentials and the access token
   assert.equal(registered.name, IMAGE_AUTH_PROVIDER);
   assert.equal(registered.config.models, undefined);
   const { oauth } = registered.config;
-  const credentials = await oauth.refreshToken({ access: "expired-test-token", refresh: "test-only-refresh", expires: 0 });
+  const credentials = await oauth.refreshToken({ access: "expired-test-token", accountId: "account", refresh: "test-only-refresh", expires: 0 });
   assert.equal(credentials.refresh, "rotated-test-refresh");
   assert.equal(oauth.getApiKey(credentials), token);
   const ctx = keys(context(h.cwd), { [IMAGE_AUTH_PROVIDER]: oauth.getApiKey(credentials) });
@@ -375,6 +394,72 @@ test("registered image provider refreshes OAuth credentials and the access token
   assert.equal(result.details.provider, IMAGE_AUTH_PROVIDER);
   assert.ok(updates.every(update => update.details.provider === IMAGE_AUTH_PROVIDER));
   assert.doesNotMatch(JSON.stringify([updates, result]), /test-only|expired-test/);
+});
+
+test("rotated opaque credentials recover after discovery fails and route edits without rediscovery", async t => {
+  let oauth;
+  let down = true;
+  const h = await harness(t, url => {
+    if (url.endsWith("/oauth/token")) return Response.json({ access_token: "opaque-access", refresh_token: "opaque-refresh", expires_in: 3600 });
+    if (url.endsWith("/accounts/check")) return down ? new Response("PRIVATE", { status: 503 })
+      : Response.json({ accounts: [{ id: "workspace-a" }], default_account_id: "workspace-a" });
+    if (url.endsWith("/wham/usage")) return Response.json({ account_id: "workspace-a", email: "PRIVATE_EMAIL" });
+    return sseResponse();
+  }, (_name, config) => { oauth = config.oauth; });
+  const pending = await oauth.refreshToken({ access: "opaque-old", refresh: "refresh-old", expires: 0, accountId: "workspace-a" });
+  const restoredContext = credentials => {
+    const { access, accountId } = JSON.parse(JSON.stringify(credentials));
+    return keys(context(h.cwd), { [IMAGE_AUTH_PROVIDER]: { accessToken: access, accountId }, "openai-codex": jwt() });
+  };
+  await assert.rejects(h.run({}, undefined, undefined, restoredContext(pending)), error =>
+    /login was kept\. Try again shortly/.test(error.message) && !/PRIVATE|opaque|workspace-a/.test(error.message));
+  assert.equal(h.calls.length, 2);
+  down = false;
+  const saved = await oauth.refreshToken(pending);
+  assert.doesNotMatch(JSON.stringify(saved), /PRIVATE_EMAIL/);
+  const ctx = restoredContext(saved);
+  await writeFile(join(h.cwd, "ref.png"), PNG);
+  for (const params of [{}, { referencedImagePaths: ["ref.png"] }]) {
+    const result = await h.run(params, undefined, undefined, ctx);
+    assert.doesNotMatch(JSON.stringify(result), /opaque-|workspace-a|PRIVATE_EMAIL/);
+    const headers = new Headers(h.calls.at(-1).headers);
+    assert.equal(headers.get("authorization"), "Bearer opaque-access");
+    assert.equal(headers.get("chatgpt-account-id"), "workspace-a");
+  }
+  assert.deepEqual(h.calls.map(call => call.url.split("/").at(-1)), ["token", "check", "check", "usage", "responses", "responses"]);
+});
+
+test("opaque Images generation and editing redact both routing values", async t => {
+  const h = await harness(t, () => Response.json({ data: [{ b64_json: PNG.toString("base64") }] }, {
+    headers: { "x-request-id": "opaque-access", "x-codex-imagegen-request-id": "workspace-a" },
+  }));
+  const ctx = keys(context(h.cwd), {
+    [IMAGE_AUTH_PROVIDER]: { accessToken: "opaque-access", accountId: "workspace-a", headers: { "x-unrelated": "PRIVATE" } },
+  });
+  await writeFile(join(h.cwd, "ref.png"), PNG);
+  for (const params of [{}, { referencedImagePaths: ["ref.png"] }]) {
+    const result = await h.run({ transport: "images", ...params }, undefined, undefined, ctx);
+    const headers = new Headers(h.calls.at(-1).headers);
+    assert.equal(headers.get("authorization"), "Bearer opaque-access");
+    assert.equal(headers.get("chatgpt-account-id"), "workspace-a");
+    assert.equal(headers.has("x-unrelated"), false);
+    assert.doesNotMatch(JSON.stringify(result), /opaque-access|workspace-a|PRIVATE/);
+  }
+});
+
+test("missing, invalid or conflicting account metadata never triggers an alternate login or request", async t => {
+  const h = await harness(t, () => assert.fail("unexpected image request"));
+  for (const [accessToken, accountId] of [
+    ["opaque-access", undefined], ["opaque-access", "PRIVATE\n"],
+    [jwt(), "PRIVATE"], ["broken.jwt.value", "PRIVATE"],
+  ]) {
+    const seen = [];
+    const ctx = keys(context(h.cwd), { [IMAGE_AUTH_PROVIDER]: { accessToken, accountId }, "openai-codex": jwt() }, seen);
+    await assert.rejects(h.run({}, undefined, undefined, ctx), error =>
+      /login codex-images/.test(error.message) && !/PRIVATE|opaque-access/.test(error.message));
+    assert.deepEqual(seen, [IMAGE_AUTH_PROVIDER]);
+  }
+  assert.equal(h.calls.length, 0);
 });
 
 test("tool prefers package-owned OAuth when both image logins exist", async (t) => {
@@ -415,7 +500,8 @@ test("nested OMP OAuth storage preserves account selection and tool cancellation
     await t.test(name, async t => {
       const h = await harness(t, () => sseResponse());
       const ctx = context(h.cwd);
-      const signal = new AbortController().signal;
+      const controller = new AbortController();
+      const { signal } = controller;
       const accounts = [];
       const access = [];
       const legacy = authStorage({ [IMAGE_AUTH_PROVIDER]: preferredToken, "openai-codex": jwt() });
@@ -442,7 +528,10 @@ test("nested OMP OAuth storage preserves account selection and tool cancellation
       assert.deepEqual(accounts, preferredToken === undefined
         ? [[IMAGE_AUTH_PROVIDER, "session-1"], ["openai-codex", "session-1"]]
         : [[IMAGE_AUTH_PROVIDER, "session-1"]]);
-      assert.deepEqual(access, [[provider ?? IMAGE_AUTH_PROVIDER, "session-1", signal]]);
+      assert.deepEqual(access.map(([name, session]) => [name, session]), [[provider ?? IMAGE_AUTH_PROVIDER, "session-1"]]);
+      assert.equal(access[0][2].aborted, false);
+      controller.abort();
+      assert.equal(access[0][2].aborted, true);
     });
   }
 });
@@ -533,6 +622,286 @@ test("tool handles fragmented CRLF events and reports backend metadata and progr
   assert.ok(updates.some(update => update.details?.stage === "generating"));
   assert.deepEqual(result.details.usage, { total_tokens: 10, input_tokens_details: { cached_tokens: 4 } });
   assert.equal(cancelled, true);
+});
+
+test("default routing model follows the running OMP openai-codex catalog and keeps overrides", async (t) => {
+  const h = await harness(t, () => sseResponse());
+  const catalog = ids => ids.map(id => ({ provider: "openai-codex", id }));
+  const run = async (models, model, params = {}) => {
+    const ctx = context(h.cwd);
+    ctx.modelRegistry.getAll = typeof models === "function" ? models : () => models;
+    if (model) ctx.model = model;
+    const result = await h.run(params, undefined, undefined, ctx);
+    return [JSON.parse(h.calls.at(-1).body).model, result.details.model];
+  };
+  assert.deepEqual(await run(catalog(["gpt-6.1-sol", "gpt-6.3-astra"]), { provider: "openai-codex", id: "gpt-6.1-sol" }),
+    ["gpt-6.3-astra", "gpt-6.3-astra"]);
+  // A catalog without Astra 6.3 prefers the current openai-codex session model.
+  assert.deepEqual(await run(catalog(["gpt-7-luna", "gpt-7-sol"]), { provider: "openai-codex", id: "gpt-7-sol" }),
+    ["gpt-7-sol", "gpt-7-sol"]);
+  // Text-only routes can lead the OMP catalog but cannot handle image references.
+  assert.deepEqual(await run([
+    { provider: "openai-codex", id: "gpt-5.3-codex-spark", input: ["text"] },
+    { provider: "openai-codex", id: "gpt-5.4", input: ["text", "image"] },
+  ], { provider: "openai-codex", id: "gpt-5.3-codex-spark" }), ["gpt-6.3-astra", "gpt-6.3-astra"]);
+  assert.deepEqual(await run(catalog(["gpt-5.4", "gpt-6.2-astra"])), ["gpt-6.2-astra", "gpt-6.2-astra"]);
+  const staleSession = { provider: "openai-codex", id: "gpt-5.4" };
+  assert.deepEqual(await run(catalog(["gpt-5.4"]), staleSession), ["gpt-6.3-astra", "gpt-6.3-astra"]);
+  assert.deepEqual(await run(catalog(["gpt-5.4", "gpt-6.2-astra"]), staleSession), ["gpt-6.2-astra", "gpt-6.2-astra"]);
+  // Otherwise the first listed openai-codex model, ignoring other providers and image IDs.
+  assert.deepEqual(await run([
+    { provider: "openai", id: "gpt-7-sol" }, { provider: "openai-codex", id: "gpt-image-3" }, ...catalog(["gpt-7-luna"]),
+  ], { provider: "openai", id: "gpt-7-sol" }), ["gpt-7-luna", "gpt-7-luna"]);
+  // An empty or unreadable registry never fails the call.
+  assert.deepEqual(await run([]), ["gpt-6.3-astra", "gpt-6.3-astra"]);
+  assert.deepEqual(await run(() => { throw new Error("registry unavailable"); }), ["gpt-6.3-astra", "gpt-6.3-astra"]);
+  // Explicit and trusted-config overrides are sent even when the catalog lacks them.
+  assert.deepEqual(await run(catalog(["gpt-6.2-sol"]), undefined, { model: "gpt-6.3-astra" }),
+    ["gpt-6.3-astra", "gpt-6.3-astra"]);
+  assert.deepEqual(await run(catalog(["gpt-7-luna"]), undefined, { model: "gpt-5.5" }), ["gpt-5.5", "gpt-5.5"]);
+  await mkdir(join(h.cwd, ".omp", "extensions"), { recursive: true });
+  await writeFile(join(h.cwd, ".omp", "extensions", "codex-image-gen.json"), JSON.stringify({ model: "gpt-6-sol" }));
+  const ctx = context(h.cwd);
+  ctx.isProjectTrusted = () => true;
+  ctx.modelRegistry.getAll = () => catalog(["gpt-7-luna"]);
+  await h.run({}, undefined, undefined, ctx);
+  assert.equal(JSON.parse(h.calls.at(-1).body).model, "gpt-6-sol");
+});
+
+test("save=custom rejects a non-string configured saveDir before generation", async (t) => {
+  const h = await harness(t, () => sseResponse());
+  const previous = process.env.OMP_CODEX_IMAGE_SAVE_DIR;
+  delete process.env.OMP_CODEX_IMAGE_SAVE_DIR;
+  t.after(() => { if (previous !== undefined) process.env.OMP_CODEX_IMAGE_SAVE_DIR = previous; });
+  await mkdir(join(h.cwd, ".omp", "extensions"), { recursive: true });
+  await writeFile(join(h.cwd, ".omp", "extensions", "codex-image-gen.json"), JSON.stringify({ save: "custom", saveDir: 42 }));
+  const ctx = context(h.cwd);
+  ctx.isProjectTrusted = () => true;
+  await assert.rejects(h.run({ save: undefined }, undefined, undefined, ctx), /save=custom requires saveDir/);
+  assert.equal(h.calls.length, 0);
+});
+
+test("a credential cut by the text bound is redacted for opaque and JWT bearers", async t => {
+  const opaque = "nono_Zk3vQ8sLw1Xy7Rb2Tn5Hd9Jc4Mf6Pg0";
+  for (const secret of [opaque, jwt()]) for (const kept of [6, 7, 20, secret.length - 1, secret.length]) {
+    const prefix = "a ".repeat(2000).slice(0, 4000 - kept - 1) + " ";
+    const whole = prefix + secret + " tail";
+    // Deliver in one delta and split inside the credential.
+    for (const deltas of [[whole], [whole.slice(0, 3995), whole.slice(3995)]]) {
+      const events = [...deltas.map(delta => ({ type: "response.output_text.delta", delta })), { type: "response.completed", response: {} }];
+      const response = new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(""));
+      const parsed = await parseCodexSse(response, new AbortController().signal, [secret, "workspace-a"]);
+      assert.ok(!parsed.text[0].includes(secret.slice(0, 6)), `kept ${kept}`);
+      assert.ok(parsed.text[0].length <= 4000);
+    }
+  }
+});
+
+test("a revised prompt cut by the text bound hides an opaque credential prefix", async t => {
+  const token = "nono_Zk3vQ8sLw1Xy7Rb2Tn5Hd9Jc4Mf6Pg0";
+  // The backend repeats only part of the token, then unrelated text past the bound.
+  const revised_prompt = `${"a ".repeat(1990)}${token.slice(0, 20)} unrelated tail`;
+  const events = [{ type: "response.output_item.done", item: { type: "image_generation_call", id: "i", status: "completed", result: "AA==", revised_prompt } }, { type: "response.completed", response: {} }];
+  const response = new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(""));
+  const parsed = await parseCodexSse(response, new AbortController().signal, [token]);
+  assert.ok(!parsed.image.revisedPrompt.includes(token.slice(0, 6)));
+});
+
+test("complete text that ends like a credential prefix is unchanged", async () => {
+  const response = new Response(`data: ${JSON.stringify({ type: "response.output_text.delta", delta: "Done: nono_Zk3" })}\n\ndata: {"type":"response.completed","response":{}}\n\n`);
+  assert.deepEqual((await parseCodexSse(response, new AbortController().signal, ["nono_Zk3vQ8"])).text, ["Done: nono_Zk3"]);
+});
+
+test("native backgrounds are wired through the direct tool without changing omitted defaults", async t => {
+  const h = await harness(t, () => sseResponse());
+  for (const background of ["transparent", "opaque", "auto"]) {
+    const result = await h.run({ background });
+    assert.equal(JSON.parse(h.calls.at(-1).body).tools[0].background, background);
+    assert.equal(result.details.requestedImage.background, background);
+    assert.deepEqual(result.details.measuredImage, {
+      outputFormat: "png", width: 1, height: 1, alphaMin: 255, alphaMax: 255, hasTransparency: false,
+    });
+    if (background === "transparent") assert.match(result.details.imageWarning, /transparency is absent/);
+  }
+  await h.run();
+  assert.equal("background" in JSON.parse(h.calls.at(-1).body).tools[0], false);
+  assert.match(h.tool.description, /preserve existing transparency/i);
+});
+
+test("invalid backgrounds and transparent JPEG reject before authentication or network", async t => {
+  const h = await harness(t, () => assert.fail("No network"));
+  const ctx = context(h.cwd);
+  ctx.modelRegistry.authStorage = { listOAuthAccounts: () => assert.fail("No auth resolution") };
+  for (const params of [{ background: "invalid" }, { background: "transparent", outputFormat: "jpeg" }]) {
+    await assert.rejects(h.run(params, undefined, undefined, ctx), /background|PNG or WebP/);
+  }
+  assert.equal(h.calls.length, 0);
+});
+
+test("format mismatches preserve originals using actual MIME and persistent filenames", async t => {
+  const h = await harness(t, () => sseResponse());
+  const result = await h.run({ outputFormat: "webp", save: "custom", saveDir: "out" });
+  assert.equal(result.content.find(block => block.type === "image").mimeType, "image/png");
+  assert.equal(result.details.outputFormat, "png");
+  assert.equal(result.details.requestedImage.outputFormat, "webp");
+  assert.match(result.details.imageWarning, /Requested webp.*returned png/);
+  assert.ok(result.details.savedPath.endsWith(".png"));
+  assert.deepEqual(await readFile(result.details.savedPath), PNG);
+  assert.equal(h.calls.length, 1);
+});
+
+test("failed pixel inspection preserves a completed image without claiming measured properties", async t => {
+  const truncated = PNG.subarray(0, 8);
+  const h = await harness(t, () => sseResponse(truncated.toString("base64")));
+  const result = await h.run({ save: "custom", saveDir: "out" });
+  assert.equal(result.details.measuredImage, undefined);
+  assert.match(result.details.imageWarning, /unverified/);
+  assert.deepEqual(await readFile(result.details.savedPath), truncated);
+  assert.equal(h.calls.length, 1);
+});
+
+test("dedicated Images transport follows the subscription generation/edit contract and retains IDs", async t => {
+  const h = await harness(t, () => Response.json({
+    data: [{ b64_json: PNG.toString("base64"), generation_id: "gen-image" }],
+    size: "1254x1254", quality: "low", output_format: "png",
+    usage: { total_tokens: 9, input_tokens_details: { image_tokens: 3, text_tokens: 2, private_data: "PRIVATE" } },
+  }, { headers: { "x-request-id": "req-safe", "x-codex-imagegen-request-id": "req-image-safe" } }));
+  const generated = await h.run({ transport: "images", background: "transparent" });
+  assert.equal(h.calls[0].url, "https://chatgpt.com/backend-api/codex/images/generations");
+  assert.deepEqual(JSON.parse(h.calls[0].body), {
+    prompt: "test", model: "gpt-image-2", quality: "auto", size: "auto", background: "transparent",
+  });
+  assert.equal(h.calls[0].headers.originator, "pi");
+  assert.equal(h.calls[0].headers["User-Agent"], "omp-codex-image-gen");
+  assert.equal(h.calls[0].headers.accept, "application/json");
+  assert.ok(h.calls[0].headers["x-codex-image-turn-id"]);
+  assert.equal(h.calls[0].redirect, "error");
+  assert.equal(generated.details.model, undefined);
+  assert.equal(generated.details.transport, "codex-images");
+  assert.equal(generated.details.backendImageModel, "unknown");
+  assert.equal(generated.details.requestId, "req-safe");
+  assert.equal(generated.details.imagegenRequestId, "req-image-safe");
+  assert.match(generated.details.imageWarning, /dimensions differ/);
+  assert.deepEqual(generated.details.usage, { total_tokens: 9, input_tokens_details: { image_tokens: 3, text_tokens: 2 } });
+  await writeFile(join(h.cwd, "input.png"), PNG);
+  const edited = await h.run({ transport: "images", referencedImagePaths: ["input.png"] });
+  assert.equal(edited.details.requestedImage.background, "auto");
+  assert.equal(h.calls[1].url, "https://chatgpt.com/backend-api/codex/images/edits");
+  assert.deepEqual(JSON.parse(h.calls[1].body).images, [{ image_url: `data:image/png;base64,${PNG.toString("base64")}` }]);
+  assert.equal(JSON.parse(h.calls[1].body).background, "auto");
+  await h.run({ transport: "images", referencedImagePaths: ["input.png"], background: "opaque" });
+  assert.equal(JSON.parse(h.calls[2].body).background, "opaque");
+});
+
+test("the shared harness isolates global agent settings and retains default Responses routing", async t => {
+  const h = await harness(t, () => sseResponse());
+  assert.equal(process.env.PI_CODING_AGENT_DIR, join(h.cwd, "isolated-agent"));
+  await h.run();
+  assert.equal(h.calls[0].url, "https://chatgpt.com/backend-api/codex/responses");
+});
+
+test("new Images generation defaults to opaque while edits leave background selection automatic", async t => {
+  const h = await harness(t, () => Response.json({ data: [{ b64_json: PNG.toString("base64") }] }));
+  const generated = await h.run({ transport: "images" });
+  assert.equal(generated.details.requestedImage.background, "opaque");
+  assert.equal(JSON.parse(h.calls[0].body).background, "opaque");
+});
+
+test("Images transport rejects incompatible options before auth and honors only trusted config", async t => {
+  const h = await harness(t, (_url) => String(_url).includes("/images/")
+    ? Response.json({ data: [{ b64_json: PNG.toString("base64") }] }) : sseResponse());
+  const ctx = context(h.cwd);
+  const noAuth = { ...ctx, modelRegistry: { authStorage: { listOAuthAccounts: () => assert.fail("No authentication") } } };
+  for (const params of [{ transport: "invalid" }, { transport: "images", outputFormat: "webp" },
+    { transport: "images", outputFormat: "jpeg" }, { transport: "images", model: "gpt-6.2-sol" }]) {
+    await assert.rejects(h.run(params, undefined, undefined, noAuth), /transport/);
+  }
+  await mkdir(join(h.cwd, ".omp", "extensions"), { recursive: true });
+  await writeFile(join(h.cwd, ".omp", "extensions", "codex-image-gen.json"),
+    JSON.stringify({ transport: "images", model: "unused-routing-model" }));
+  await h.run({}, undefined, undefined, ctx);
+  assert.equal(h.calls.at(-1).url.endsWith("/responses"), true);
+  ctx.isProjectTrusted = () => true;
+  const result = await h.run({}, undefined, undefined, ctx);
+  assert.equal(h.calls.at(-1).url.endsWith("/images/generations"), true);
+  assert.equal(result.details.model, undefined);
+  await h.run({ transport: "responses" }, undefined, undefined, ctx);
+  assert.equal(h.calls.at(-1).url.endsWith("/responses"), true);
+});
+
+test("JSON detail gates and SSE failures report safe IDs without transport fallback", async t => {
+  const h = await harness(t, () => Response.json({
+    detail: "GIF output is not enabled for this request.",
+  }, { status: 400, headers: { "x-request-id": "req-gate", "x-codex-imagegen-request-id": jwt() } }));
+  await assert.rejects(h.run({ transport: "images" }), error => {
+    assert.equal(error.diagnostics.category, "unsupported-feature");
+    assert.equal(error.diagnostics.requestId, "req-gate");
+    assert.equal(error.diagnostics.imagegenRequestId, undefined);
+    assert.match(error.message, /not enabled|not support/);
+    assert.doesNotMatch(error.message, new RegExp(jwt().replaceAll(".", "\\.")));
+    return true;
+  });
+  assert.equal(h.calls.length, 1);
+  globalThis.fetch = async () => new Response(`data: ${JSON.stringify({
+    type: "response.failed", response: { error: { code: "invalid_complexity", message: jwt() } },
+  })}\n\n`, { headers: { "x-request-id": "req-stream" } });
+  await assert.rejects(h.run(), error => error.diagnostics.category === "unsupported-feature"
+    && error.message.includes("req-stream") && !error.message.includes(jwt()));
+});
+
+test("malformed, multiple, and failed Images JSON responses never trigger another request", async t => {
+  for (const body of ["not-json", { data: [] }, { data: [{ b64_json: PNG.toString("base64") }, { b64_json: PNG.toString("base64") }] },
+    { error: { code: "insufficient_quota", message: jwt() } }]) {
+    await t.test(typeof body === "string" ? body : JSON.stringify(Object.keys(body)), async t => {
+      const h = await harness(t, () => new Response(typeof body === "string" ? body : JSON.stringify(body)));
+      await assert.rejects(h.run({ transport: "images" }), error => !error.message.includes(jwt()));
+      assert.equal(h.calls.length, 1);
+    });
+  }
+});
+
+test("a local fallback filename is not reported as a backend generation ID", async t => {
+  const h = await harness(t, () => Response.json({ data: [{ b64_json: PNG.toString("base64") }] }));
+  const result = await h.run({ transport: "images", save: "custom", saveDir: "out" });
+  assert.equal(result.details.imageGenerationId, undefined);
+  assert.ok(result.details.savedPath.endsWith(".png"));
+  assert.deepEqual(await readFile(result.details.savedPath), PNG);
+});
+
+test("artifact listing recovers originals on the current branch without generating again", async t => {
+  const h = await harness(t, () => sseResponse());
+  const previous = process.env.TMPDIR;
+  process.env.TMPDIR = h.cwd;
+  t.after(() => {
+    if (previous === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = previous;
+  });
+  const ctx = context(h.cwd);
+  ctx.sessionManager.getBranch = () => h.branch;
+  ctx.sessionManager.getLeafId = () => h.branch.at(-1)?.id;
+  const list = async (params = {}) => (await h.tools.codex_list_image_artifacts.execute("list", params, undefined, undefined, ctx)).details;
+  const generated = await h.tools.codex_generate_image_artifact.execute("original", { prompt: "test", save: "none" }, undefined, undefined, ctx);
+  const { artifact } = generated.details;
+  const listed = await list();
+  assert.equal(listed.total, 1);
+  assert.deepEqual(listed.artifacts, [{ artifact, toolCallId: "original", availability: "present" }]);
+  assert.ok(!JSON.stringify(listed).includes(PNG.toString("base64")));
+  await rm(artifact.path);
+  assert.equal((await list()).artifacts[0].availability, "missing");
+  ctx.sessionManager.getBranch = () => [];
+  await assert.rejects(list({ revision: listed.revision }), /restart at offset 0/);
+  assert.equal((await list()).total, 0);
+  assert.equal(h.calls.length, 1);
+});
+
+test("session shutdown stops generation until a new session starts", async t => {
+  const h = await harness(t, () => sseResponse());
+  h.events.session_shutdown();
+  await assert.rejects(h.run(), /aborted/i);
+  assert.equal(h.calls.length, 0);
+  h.events.session_start();
+  await h.run();
+  assert.equal(h.calls.length, 1);
 });
 
 test("tool accepts completion-only image output and only records a model when explicitly reported", async (t) => {

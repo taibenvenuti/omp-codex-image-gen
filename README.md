@@ -43,14 +43,14 @@ Select **ChatGPT Plus/Pro (Codex)**, or run `/login codex-images` (see [Authenti
 Generate a pixel-art sword icon with a blue blade and gold hilt.
 ```
 
-OMP invokes `codex_generate_image` with your prompt, optionally includes up to five local or recent conversation images for editing, streams the response from the Codex backend, and saves the resulting image according to the save mode. The `model` parameter controls the Codex routing model (default `gpt-6.2-sol`), not the image model. The backend selects the image model; `backendImageModel` is `"unknown"` unless the response explicitly reports an image model.
+OMP invokes `codex_generate_image` with your prompt and up to five optional references. Responses defaults to `gpt-6.3-astra` with low reasoning effort. This routes the request; the backend selects the image model. `backendImageModel` is `"unknown"` unless the response explicitly reports an image model.
 
 The tool reports generation stages and the backend's returned size, quality, background, and format in `details.reportedImage`. These are server-reported values, not guarantees inferred from the prompt. `details.byteCount` records decoded bytes; `details.generationDurationMs` records elapsed generation/save time. Check the actual image before using it, especially for exact dimensions or alpha transparency.
 
 ### Subscription reliability and limits
 
 - Requests identify this package with its own User-Agent. The `codex-images` login uses the Codex-compatible public OAuth client; it does not launch the Codex app, read its credentials, import browser cookies, or fall back to paid API calls.
-- One five-minute network deadline covers the connection, retries, and stream. Escape cancels network work; the remote generation may still finish.
+- Each account can run two generations and queue eight more. The five-minute deadline includes queuing. Escape cancels local work; the remote generation may still finish.
 - Prompts: 32,000 characters. References: five regular PNG/JPEG/WebP files or conversation images, at most 20 MiB each and 50 MiB combined.
 - Responses: 100 MiB total, with at most one 32 MiB decoded output image. Base64 and format signatures are checked; this is not a full image decoder. Backend text and revised prompts are limited to 4,000 characters; HTTP error bodies are read only up to 16 KiB and are not displayed.
 - Transient HTTP failures have bounded retries. Quota exhaustion, moderation errors, failed/incomplete streams, connection errors, and deadlines are not automatically retried. Avoid immediately repeating an ambiguous failure: the first generation may have consumed quota.
@@ -70,6 +70,8 @@ For chained edits, use `referencedImagePaths: [artifact.path]`. `numLastImagesTo
 
 #### Artifact storage and recovery
 
+`codex_list_image_artifacts` lists current-branch metadata without consuming quota. Use the returned `nextOffset` as `offset` with the same `revision` to continue. File availability does not verify its contents.
+
 The artifact tool reserves a new private `omp-codex-image-*` directory under the OS temporary directory before generating. Original files have user-only permissions (directory `0700`, file `0600`) and are never overwritten. `save: "none"` means **no persistent user copy** for this tool; it does not disable temporary original storage. The direct tool's `none` mode still does not write the image to disk.
 
 Completed originals are not automatically deleted by this extension, including on script failure/timeout, reload, shutdown, or branch changes. They remain until user or OS temporary-file cleanup; there is no guaranteed retention period across OS cleanup or reboot. Copy needed assets to persistent storage. Only incomplete reservations owned by the current call are cleaned up.
@@ -78,11 +80,15 @@ Before generation, a branch-local `codex-image-artifact-reservation` entry ancho
 
 If temporary storage is known to be unavailable, the artifact call fails before generation. If writing the original fails after generation, a successful requested persistent save becomes the recovery artifact, with a warning. If neither file can be saved, the call fails explicitly: **quota may already have been consumed and there is no recoverable artifact**. No generation retry is made. A failure to persist session recovery metadata is reported with the recoverable file path rather than hiding the completed file.
 
-### Images 2.5 and API fallback
+### Native transparency and optional API models
+
+For subscription cutouts, use `background: "transparent"` with PNG or WebP. `details.requestedImage` records the request, `details.reportedImage` records backend claims, and `details.measuredImage` records decoded dimensions and alpha when inspection succeeds. Check `imageWarning` before relying on the result.
+
+The separately billed API CLI also accepts `--model gpt-image-2.6-sunburst` for detail or `--model gpt-image-2.6-flare` for fast iteration. Neither is a subscription routing model.
 
 The optional `skills/imagegen/scripts/image_gen.py` API CLI accepts `--model gpt-image-2.5-flare` or `--model gpt-image-2.5-sunburst`, including their `2026-09-08` snapshots. Both accept `--quality xhigh` and `--quality max` in addition to the existing quality settings. The CLI default remains `gpt-image-2`. Both 2.5 models support `--size auto` and custom dimensions such as `1536x864`, under the [documented size constraints](skills/imagegen/references/image-api.md#flexible-sizes-gpt-image-2-and-25). Resolutions above `2560x1440` are experimental.
 
-GPT Image 2 now supports native transparency in preview: use `--model gpt-image-2 --background transparent --output-format png` (or `webp`) in confirmed CLI mode. This uses `OPENAI_API_KEY` and separate API billing. The OMP tool still uses chroma-key removal because it has no background parameter.
+For CLI transparency use `--model gpt-image-2 --background transparent --output-format png` (or `webp`). This uses `OPENAI_API_KEY` and separate API billing.
 
 Public API model selection does not establish support for the same options on the private Codex backend. The extension does not expose Flare/Sunburst selection or claim that your account has received the Images 2.5 rollout.
 
@@ -113,7 +119,7 @@ The package implements the Codex-compatible OAuth protocol itself. It neither im
 
 Existing OMP `openai-codex` credentials (**ChatGPT Plus/Pro (Codex)** in `/login`) remain a compatibility fallback when `codex-images` credentials are absent. With both image logins, `codex-images` wins. A selected login that fails to refresh or generate does not switch to another account.
 
-Both image logins use `https://chatgpt.com/backend-api/codex/responses`. The `openai` plan-sharing OAuth grant is different and [does not support image generation](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations). The extension never sends that chat token to the Codex backend. API keys do **not** enable this tool or API-key billing.
+Both image logins use the Codex subscription backend (`/responses` by default, `/images` by opt-in). The `openai` plan-sharing OAuth grant is different and [does not support image generation](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations). The extension never sends that chat token to the Codex backend. API keys do **not** enable this tool or API-key billing.
 
 ## Configuration
 
@@ -128,7 +134,7 @@ Project configuration overrides global configuration for trusted projects.
 {
   "save": "global",
   "saveDir": "~/Pictures/generated",
-  "model": "gpt-6.2-sol"
+  "model": "gpt-6.3-astra"
 }
 ```
 
@@ -136,7 +142,8 @@ Project configuration overrides global configuration for trusted projects.
 | --- | --- | --- | --- |
 | `save` | string | `"global"` | `none`, `project`, `global`, or `custom` |
 | `saveDir` | string | — | Directory used by `custom` mode |
-| `model` | string | `"gpt-6.2-sol"` | Codex routing model, not the backend image model |
+| `transport` | string | `"responses"` | `images` opts into PNG-only generation/editing with automatic quality and size |
+| `model` | string | `"gpt-6.3-astra"` | Responses routing only. If missing from the catalog, prefer the eligible Codex session model, then the first eligible route. Skip text-only and older GPT generations. Keep the default for stale catalogs. Explicit overrides are preserved. |
 
 Environment overrides:
 
@@ -159,7 +166,9 @@ Both generation entry points accept these parameters.
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
 | `prompt` | string | ✅ | The image generation prompt. |
-| `model` | string | — | Override the Codex routing model. Defaults to config or `gpt-6.2-sol`. |
+| `model` | string | — | Override the Responses routing model. Not accepted with `images`. |
+| `transport` | string | — | `responses` (default) or `images` (PNG only). |
+| `background` | string | — | `auto`, `opaque`, or `transparent` (PNG or WebP). |
 | `outputFormat` | string | — | `png` (default), `jpeg`, or `webp`. |
 | `save` | string | — | Override save mode for this call. |
 | `saveDir` | string | — | Directory when `save=custom`. Relative paths resolve under CWD. |
@@ -169,10 +178,10 @@ Both generation entry points accept these parameters.
 ## How it works
 
 1. Resolves package-owned `codex-images` OAuth via OMP, or falls back to available `openai-codex` OAuth.
-2. Sends a request to the Codex Responses endpoint and routing model (default `gpt-6.2-sol`) with the `image_generation` tool enabled.
+2. Uses Responses with `image_generation` by default or the dedicated Images endpoint when requested.
 3. For edits, attaches the selected local or conversation images to the request.
 4. The backend selects an image model to generate or edit the image.
-5. Parses the SSE stream and strictly validates the returned base64 and image format.
+5. Validates image bytes, uses the actual output format for filenames and MIME types, and inspects dimensions and transparency.
 6. For the artifact tool, commits the reserved temporary original and records its branch-local recovery metadata.
 7. Saves a persistent copy according to the active save mode; failures produce a bounded warning without discarding a usable inline image or artifact.
 8. Returns the direct inline image or structured artifact metadata.

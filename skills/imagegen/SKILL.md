@@ -15,8 +15,8 @@ Generates or edits images for the current project (for example website assets, g
 
 This skill has exactly two top-level modes:
 
-- **Default OMP tool mode (preferred):** OMP `codex_generate_image` tool for new image generation, edits using up to five local or recent conversation images, reference variants, and simple transparent-image requests. Does not require `OPENAI_API_KEY`.
-- **Fallback CLI mode:** `scripts/image_gen.py` CLI. Use when the user explicitly asks for the CLI/API/model path, or after the user explicitly confirms a native transparency API fallback. Requires `OPENAI_API_KEY` and separate API billing.
+- **Default OMP tool mode (preferred):** OMP `codex_generate_image` tool for new image generation, edits using up to five local or recent conversation images, reference variants, and native transparent-image requests. Does not require `OPENAI_API_KEY`.
+- **Fallback CLI mode:** `scripts/image_gen.py` CLI. Use only when the user explicitly asks for or confirms the CLI/API/model path. Requires `OPENAI_API_KEY` and separate API billing.
 
 Within CLI fallback, the CLI exposes three subcommands:
 
@@ -25,20 +25,26 @@ Within CLI fallback, the CLI exposes three subcommands:
 - `generate-batch`
 
 Rules:
+- Recover existing current-branch artifacts with `codex_list_image_artifacts` after a later script failure; inspect availability and use returned paths instead of generating again. Listing consumes no image quota. Pass the returned `revision` and use `nextOffset` as `offset` for the next page.
+- Direct and artifact requests share bounded account admission (two active, eight queued). Queue time counts toward the five-minute total deadline. Queueing does not authorize extra assets; cancellation after dispatch can still consume quota. Reported metadata is not measured pixel properties or verified cost.
 - Use the OMP `codex_generate_image` tool by default for new image generation requests.
 - `codex_generate_image` returns an inline image. For scripted or nested workflows that must not handle image payloads, use `codex_generate_image_artifact`, which returns `{ summary, artifact: { path, mimeType, byteCount }, savedPath?, saveWarning? }` without image bytes. Both tools support the same generation/edit parameters and image login.
 - Never print or store base64 image bytes. Read `artifact.path` only when the original must be displayed, and pass artifact paths directly through `referencedImagePaths` for chained edits.
 - Artifact `save: "none"` still writes a private temporary original; it means no persistent user copy. Completed originals survive script failure/timeout, reload, shutdown, and branch changes until user/OS cleanup. Copy needed project assets to persistent storage. Run `/image-artifacts` to recover current-branch paths without generation. Recent-image selection includes branch-local original artifacts, even if never displayed; reference-size limits still apply.
 - Do not retry artifact-storage failures automatically. Known storage failures reject before generation; failures after backend success can already have consumed quota. A successful requested persistent save can be used as recovery if the temporary write fails. If neither succeeds, the tool explicitly reports that no artifact is recoverable.
-- Image login: use the existing OMP `openai-codex` login or `/login codex-images` (ChatGPT OAuth in OMP). The Codex app is not required. New `openai` plan-sharing chat OAuth cannot generate images. Never ask the user to paste login URLs or tokens into chat.
+- Image login is separate from chat: use `/login codex-images` and complete the ChatGPT OAuth flow in OMP. The Codex app is not required. Existing legacy OMP `openai-codex` OAuth can be a fallback; new `openai` plan-sharing chat OAuth cannot generate images. Never ask the user to paste login URLs or tokens into chat.
+- Legacy OAuth is used only when owned image credentials are absent. Configured but unusable `codex-images` credentials block fallback; repair that login instead of switching accounts.
+- Never substitute another image provider: it may have different approval, billing, and recovery rules.
 - The tool's `model` parameter selects a Codex routing model, not Flare or Sunburst. Do not claim a specific served image model unless the response reports it. Read `details.reportedImage` for backend-reported output settings, then inspect the actual image; prompt requests for quality, dimensions, or transparency are not guarantees.
-- The default routing model is `gpt-6.2-sol`. Explicit tool parameters and configuration values override this default.
+- Responses prefers `gpt-6.3-astra` with low reasoning effort. Explicit tool parameters and configuration values override automatic routing.
+- Keep the default `responses` transport unless the user explicitly selects `images` or trusted configuration selects it. `images` is PNG-only, uses automatic size/quality, and rejects a per-call routing `model`. Never switch transports automatically after a failure.
+- `requestedImage` is intent, `reportedImage` is the server report, and `measuredImage` contains independently decoded dimensions and alpha properties. `imageWarning` does not authorize regeneration. Preserve originals if inspection is unavailable or a format differs.
+- Do not request GIF, SVG, complexity, masks, markup, or Flare/Sunburst selection through these subscription tools. GIF client support exists upstream but server access is not verified for this extension.
 - Do not automatically repeat quota, connection, timeout, or incomplete-stream failures. The remote generation may already have consumed quota.
-- Use `referencedImagePaths` for edits when every target has a local path. Use `numLastImagesToInclude` only when a target is available solely in recent conversation history. Never provide both selectors. Masks and advanced CLI-only controls still require confirmed CLI fallback.
+- Use `referencedImagePaths` for edits when every target has a local path. Inspect unseen local targets with OMP `read` first. Use `numLastImagesToInclude` only when a target is available solely in recent conversation history. Never provide both selectors. Masks and advanced CLI-only controls still require confirmed CLI fallback.
 - Do not switch to CLI fallback for ordinary generation quality, size, or output file-path control.
-- If the user explicitly asks for a transparent image/background, stay on OMP `codex_generate_image` first: prompt for a flat removable chroma-key background, then remove it locally with the installed helper at `scripts/remove_chroma_key.py`, which bootstraps Pillow when needed.
+- For cutouts or background removal, set `background: "transparent"` and use PNG or WebP. For edits, preserve existing transparency unless the user asks to change it.
 - Never silently switch from OMP `codex_generate_image` or CLI `gpt-image-2` to CLI `gpt-image-1.5`. Treat this as a model/path downgrade and ask the user before doing it, unless the user has already explicitly requested `gpt-image-1.5`, `scripts/image_gen.py`, or CLI fallback.
-- If a transparent request appears too complex for clean chroma-key removal, asks for true/native transparency, or local removal fails validation, offer CLI `gpt-image-2 --background transparent --output-format png` (native transparency preview). Run the CLI fallback only after the user confirms.
 - The word `batch` by itself does not mean CLI fallback. If the user asks for many assets or says to batch-generate assets without explicitly asking for CLI/API/model controls, stay on the OMP tool path and issue one OMP tool call per requested asset or variant.
 - If the OMP tool fails or is unavailable, tell the user the CLI fallback exists and that it requires `OPENAI_API_KEY`. Proceed only if the user explicitly asks for that fallback.
 - If the user explicitly asks for CLI mode, use the bundled `scripts/image_gen.py` workflow. Do not create one-off SDK runners.
@@ -53,7 +59,8 @@ OMP tool save-path policy:
   2. If the image is meant for the current project, copy the final selected image into the workspace before finishing and leave the original in place.
   3. If the image is only for preview or brainstorming, render it inline; the underlying file can remain at the default `<omp-agent-dir>/generated-images/<omp-session-id>/*` path.
 - Never leave a project-referenced asset only at the default `<omp-agent-dir>/generated-images/<omp-session-id>/*` path.
-- Move or delete an OMP-generated original only when the user explicitly requests it.
+- Move or delete a OMP-generated original only when the user explicitly requests it.
+- Use a matching extension when copying returned bytes to a project filename. If the requested filename's extension differs from the actual format, report the mismatch and use the actual extension. Do not simply rename JPEG bytes to `.png` or otherwise disguise the format; an exact-format conversion must be a separate, explicit local operation that preserves the original.
 - Do not overwrite an existing asset unless the user explicitly asked for replacement; otherwise create a sibling versioned filename such as `hero-v2.png` or `item-icon-edited.png`.
 
 Shared prompt guidance for both modes lives in `references/prompting.md` and `references/sample-prompts.md`.
@@ -65,7 +72,7 @@ Fallback-only docs/resources for CLI mode:
 - `scripts/image_gen.py`
 
 Local post-processing helper:
-- `scripts/remove_chroma_key.py`: removes a flat chroma-key background from a generated image and writes a PNG/WebP with alpha. It uses Pillow from the active environment when available; otherwise it lazily installs Pillow with `uv` (or `python -m pip` fallback) into a per-interpreter cache under `~/.cache/omp/imagegen/pillow/<interpreter-tag>/`. Prefer auto-key sampling, soft matte, and despill for antialiased edges.
+- `scripts/remove_chroma_key.py`: optional local recovery for an existing chroma-key source. It is not the normal transparency workflow.
 
 ## When to use
 - Generate a new image (concept art, product shot, cover, website hero)
@@ -92,11 +99,13 @@ Intent:
 - If the user provides no images, treat the request as **generate**.
 
 OMP edit semantics:
+- Inspect unseen local targets with OMP `read` before editing, while passing original file paths to the generation tool.
 - Use `referencedImagePaths` when all edit targets have readable local paths, with at most five paths.
 - Use `numLastImagesToInclude` for the smallest recent-conversation window containing all targets, from one to five images.
 - Never provide both image selectors. If neither can include every target, ask the user to attach or provide the missing image.
 - Use confirmed CLI fallback only for masks or other explicit CLI-only parameters.
 - For edits, preserve invariants aggressively and save non-destructively by default.
+- Preserve existing alpha with `background: "transparent"` unless the user requests an opaque background.
 
 Execution strategy:
 - In the OMP tool default path, produce many assets or variants by issuing one `codex_generate_image` call per requested asset or variant.
@@ -106,7 +115,7 @@ Execution strategy:
 Assume the user wants a new image unless they clearly ask to change an existing one.
 
 ## Workflow
-1. Decide the top-level mode: OMP tool by default for generation, supported edits, and simple transparent-output requests; fallback CLI only if explicitly requested or after the user confirms an unsupported edit control or transparent-output fallback.
+1. Decide the top-level mode: OMP tool by default, including native transparent-output requests; fallback CLI only if explicitly requested or confirmed.
 2. Decide the intent: `generate` or `edit`.
 3. Decide whether the output is preview-only or meant to be consumed by the current project.
 4. Decide the execution strategy: single asset vs repeated OMP tool calls vs CLI `generate-batch`.
@@ -115,13 +124,13 @@ Assume the user wants a new image unless they clearly ask to change an existing 
    - reference image
    - edit target
    - supporting insert/style/compositing input
-7. For local edit targets, pass up to five paths through `referencedImagePaths`. For pathless conversation images, use the smallest valid `numLastImagesToInclude`.
+7. Inspect unseen local targets with OMP `read`, then pass up to five original paths through `referencedImagePaths`. For pathless conversation images, use the smallest valid `numLastImagesToInclude`.
 8. If the user asked for a photo, illustration, sprite, product image, banner, or other explicitly raster-style asset, use `codex_generate_image` rather than substituting SVG/HTML/CSS placeholders. If the request is for an icon, logo, or UI graphic that should match existing repo-native SVG/vector/code assets, prefer editing those directly instead.
 9. Augment the prompt based on specificity:
    - If the user's prompt is already specific and detailed, normalize it into a clear spec without adding creative requirements.
    - If the user's prompt is generic, add tasteful augmentation only when it materially improves output quality.
 10. Use the OMP `codex_generate_image` tool by default for generation and supported existing-image edits. Ask for CLI fallback confirmation only when the request requires unsupported controls such as masks.
-11. For transparent-output requests, follow the transparent image guidance below: generate with OMP `codex_generate_image` on a flat chroma-key background, copy the selected output into the workspace or `tmp/imagegen/`, run the installed `scripts/remove_chroma_key.py` helper (it bootstraps Pillow if needed), and validate the alpha result before using it. If this path looks unsuitable or fails, ask before switching to the API CLI.
+11. For transparent-output requests, set `background: "transparent"` and preserve the returned alpha. For edits, preserve existing transparency unless asked to change it.
 12. Inspect outputs and validate: subject, style, composition, text accuracy, and invariants/avoid items.
 13. Iterate with a single targeted change, then re-check.
 14. For preview-only work, render the image inline; the underlying file may remain at the default `<omp-agent-dir>/generated-images/<omp-session-id>/<image-call-id>.*` path.
@@ -132,44 +141,19 @@ Assume the user wants a new image unless they clearly ask to change an existing 
 
 ## Transparent image requests
 
-Transparent-image requests still use OMP `codex_generate_image` first. Because the OMP tool does not expose a true transparent-background control, create a removable chroma-key source image and then convert the key color to alpha locally.
+Use OMP's native `background: "transparent"` control, including for hair, glass,
+soft shadows, and other subjects that chroma keying handles poorly. Use PNG or
+WebP with Responses; the opt-in Images transport supports PNG only.
 
-Default sequence:
-1. Use OMP `codex_generate_image` to generate the requested subject on a perfectly flat solid chroma-key background.
-2. Choose a key color that is unlikely to appear in the subject: default `#00ff00`, use `#ff00ff` for green subjects, and avoid `#0000ff` for blue subjects.
-3. After generation, copy the selected source image from `<omp-agent-dir>/generated-images/<omp-session-id>/<image-call-id>.*` into the workspace or `tmp/imagegen/` and leave the original in place.
-4. Run the bundled helper from this skill directory:
-   ```bash
-   python "scripts/remove_chroma_key.py" \
-     --input <source> \
-     --out <final.png> \
-     --auto-key border \
-     --soft-matte \
-     --transparent-threshold 12 \
-     --opaque-threshold 220 \
-     --despill
-   ```
-   The helper first uses Pillow from the active environment and installs it only when that import fails, into an interpreter-specific cache directory (named from the Python implementation and ABI, e.g. `cpython-313`) under `~/.cache/omp/imagegen/pillow`; set `OMP_IMAGEGEN_PYTHON_PACKAGES` to override the cache root.
-5. Validate that the output has an alpha channel, transparent corners, plausible subject coverage, and no obvious key-color fringe. If a thin fringe remains, retry once with `--edge-contract 1`; use `--edge-feather 0.25` only when the edge is visibly stair-stepped and the subject is not shiny or reflective.
-6. Save the final alpha PNG/WebP in the project if the asset is project-bound. Never leave a project-referenced transparent asset only under `<omp-agent-dir>/generated-images/<omp-session-id>/*`.
+Preserve the original bytes and alpha. Check `measuredImage.hasTransparency`
+when available and inspect the visual result for edge quality, subject coverage,
+and unwanted background. If inspection is unavailable, report that uncertainty;
+do not automatically regenerate or switch to paid API billing.
 
-Prompt transparent requests like this:
-
-```text
-Create the requested subject on a perfectly flat solid #00ff00 chroma-key background for background removal.
-The background must be one uniform color with no shadows, gradients, texture, reflections, floor plane, or lighting variation.
-Keep the subject fully separated from the background with crisp edges and generous padding.
-Do not use #00ff00 anywhere in the subject.
-No cast shadow, no contact shadow, no reflection, no watermark, and no text unless explicitly requested.
-```
-
-Do not automatically use CLI `gpt-image-2 --background transparent --output-format png` instead of chroma keying. Ask the user first when the user asks for true/native transparency, when local removal fails validation, or when the requested image is complex: hair, fur, feathers, smoke, glass, liquids, translucent materials, reflective objects, soft shadows, realistic product grounding, or subject colors that conflict with all practical key colors.
-
-Use a concise confirmation like:
-
-```text
-This likely needs native transparency. The OMP tool uses chroma-key removal. The API CLI supports native transparency in preview with gpt-image-2. It requires OPENAI_API_KEY and separate API billing. Should I use that fallback?
-```
+For transparent-image edits, repeat the invariants and preserve existing alpha
+unless the user requests a different background. Do not add key colors or ban
+shadows and reflections merely to simplify background removal. Keep project
+assets in persistent workspace storage, leaving private originals intact.
 
 ## Prompt augmentation
 
@@ -217,7 +201,7 @@ Edit:
 - identity-preserve — try-on, person-in-scene; lock face/body/pose.
 - precise-object-edit — remove/replace a specific element (including interior swaps).
 - lighting-weather — time-of-day/season/atmosphere changes only.
-- background-extraction — transparent background / clean cutout. Use OMP `codex_generate_image` with chroma-key removal first for simple opaque subjects; ask before using CLI true transparency for complex subjects.
+- background-extraction — transparent background / clean cutout. Set `background: "transparent"` and preserve fine edges, label text, and alpha.
 - style-transfer — apply reference style while changing subject/scene.
 - compositing — multi-image insert/merge with matched lighting/perspective.
 - sketch-to-render — drawing/line art to photoreal render.
@@ -246,7 +230,7 @@ Avoid: <negative constraints>
 Notes:
 - `Asset type` and `Input images` are prompt scaffolding, not dedicated CLI flags.
 - `Scene/backdrop` refers to the visual setting. It is not the same as the fallback CLI `background` parameter, which controls output transparency behavior.
-- Fallback-only execution notes such as `Quality:`, `Input fidelity:`, masks, output format, and output paths belong in the CLI path only. Do not treat them as OMP `codex_generate_image` tool arguments.
+- Quality, input fidelity, and masks are not OMP subscription parameters. Use OMP's actual camelCase `outputFormat`, `save`, `saveDir`, `background`, and `transport` controls, not CLI flag names.
 
 Augmentation rules:
 - Keep it short.
@@ -288,7 +272,7 @@ Constraints: change only the background; keep the product and its edges unchange
 - If the prompt is generic, add only the extra detail that will materially help.
 - If the prompt is already detailed, normalize it instead of expanding it.
 - For CLI fallback only, see `references/cli.md` and `references/image-api.md` for model, `quality`, `input_fidelity`, masks, output format, and output-path guidance.
-- For transparent images, use the built-in-first chroma-key workflow unless the request needs native CLI transparency; ask before switching to the API CLI.
+- For transparent images, request native transparency and preserve alpha. Do not switch billing merely for a cutout.
 
 More principles shared by both modes: `references/prompting.md`.
 Copy/paste specs shared by both modes: `references/sample-prompts.md`.
@@ -300,14 +284,14 @@ Asset-type templates (website assets, game assets, wireframes, logo) are consoli
 
 The fallback CLI defaults to `gpt-image-2`.
 
-- Keep `gpt-image-2` as the CLI default. For explicit 2.5 requests, use `gpt-image-2.5-flare` for fast generation or `gpt-image-2.5-sunburst` for editing precision. Both also accept `xhigh` and `max` quality and their `2026-09-08` snapshots. Both support the flexible size constraints below; sizes above `2560x1440` are experimental. Leave 2.5 `input_fidelity` unset; support for that control is not verified.
+- Keep `gpt-image-2` as the CLI default. For explicit API requests use `gpt-image-2.6-flare` for speed or `gpt-image-2.6-sunburst` for detail and precision editing. The 2.5 variants and their `2026-09-08` snapshots remain supported. Both families accept `xhigh` and `max` quality and flexible sizes. Omit `input_fidelity`.
 - Native transparency is available in preview with CLI `gpt-image-2 --background transparent --output-format png` (or `webp`). Ask before switching from OMP to this separately billed API path.
 - `gpt-image-2` always uses high fidelity for image inputs; do not set `input_fidelity` with this model.
 - `gpt-image-2` supports `quality` values `low`, `medium`, `high`, and `auto`.
 - Use `quality low` for fast drafts, thumbnails, and quick iterations. Use `medium`, `high`, or `auto` for final assets, dense text, diagrams, identity-sensitive edits, or high-resolution outputs.
 - Square images are typically fastest to generate. Use `1024x1024` for fast square drafts.
 - If the user asks for 4K-style output, use `3840x2160` for landscape or `2160x3840` for portrait.
-- GPT Image 2 and 2.5 API size may be `auto` or `WIDTHxHEIGHT` if all constraints hold: max edge `<= 3840px`, both edges multiples of `16px`, long-to-short ratio `<= 3:1`, total pixels between `655,360` and `8,294,400`.
+- GPT Image 2, 2.5, and 2.6 API size may be `auto` or `WIDTHxHEIGHT` if all constraints hold: max edge `<= 3840px`, both edges multiples of `16px`, long-to-short ratio `<= 3:1`, total pixels between `655,360` and `8,294,400`.
 
 Popular `gpt-image-2` sizes:
 - `1024x1024` square
@@ -372,5 +356,5 @@ If installation is not possible in this environment, tell the user which depende
 - `references/cli.md`: fallback-only CLI usage via `scripts/image_gen.py`.
 - `references/image-api.md`: fallback-only API/CLI parameter reference.
 - `references/codex-network.md`: fallback-only network/sandbox troubleshooting for CLI mode.
-- `scripts/image_gen.py`: fallback-only CLI implementation. Do not load or use it unless the user explicitly chooses CLI mode or explicitly confirms a transparent request's true CLI transparency fallback.
-- `scripts/remove_chroma_key.py`: local post-processing helper for OMP-tool transparent-image requests.
+- `scripts/image_gen.py`: fallback-only CLI implementation. Do not load or use it unless the user explicitly chooses or confirms CLI mode.
+- `scripts/remove_chroma_key.py`: optional recovery for existing chroma-key images.

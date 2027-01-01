@@ -96,9 +96,11 @@ def _check_image_paths(paths: Iterable[str]) -> List[Path]:
         path = Path(raw)
         if not path.exists():
             _die(f"Image file not found: {path}")
-        if path.stat().st_size > MAX_IMAGE_BYTES:
-            _warn(f"Image exceeds 50MB limit: {path}")
+        if not path.is_file() or path.stat().st_size >= MAX_IMAGE_BYTES:
+            _die(f"Expected a regular image file under 50MB: {path}")
         resolved.append(path)
+        if len(resolved) > 16:
+            _die("At most 16 input images are supported")
     return resolved
 
 
@@ -144,7 +146,7 @@ def _validate_flexible_size(size: str, model: str) -> None:
 
 
 def _validate_size(size: str, model: str) -> None:
-    if _is_gpt_image_2(model) or _is_gpt_image_2_5(model):
+    if _is_gpt_image_2(model) or _is_flare_or_sunburst(model):
         _validate_flexible_size(size, model)
         return
 
@@ -158,8 +160,10 @@ def _is_gpt_image_2(model: str) -> bool:
     return model in {GPT_IMAGE_2_MODEL, "gpt-image-2-2026-04-21"}
 
 
-def _is_gpt_image_2_5(model: str) -> bool:
+def _is_flare_or_sunburst(model: str) -> bool:
     return model in {
+        "gpt-image-2.6-flare",
+        "gpt-image-2.6-sunburst",
         "gpt-image-2.5-flare",
         "gpt-image-2.5-flare-2026-09-08",
         "gpt-image-2.5-sunburst",
@@ -168,7 +172,7 @@ def _is_gpt_image_2_5(model: str) -> bool:
 
 
 def _validate_quality(quality: str, model: str) -> None:
-    allowed = ALLOWED_QUALITIES | {"xhigh", "max"} if _is_gpt_image_2_5(model) else ALLOWED_QUALITIES
+    allowed = ALLOWED_QUALITIES | {"xhigh", "max"} if _is_flare_or_sunburst(model) else ALLOWED_QUALITIES
     if quality not in allowed:
         _die(f"quality for {model} must be one of {', '.join(sorted(allowed))}.")
 
@@ -198,15 +202,14 @@ def _validate_transparency(background: Optional[str], output_format: str) -> Non
 def _validate_model_specific_options(
     *,
     model: str,
-    background: Optional[str],
+    complexity: Optional[str],
     input_fidelity: Optional[str] = None,
 ) -> None:
-    if not _is_gpt_image_2(model):
-        return
-    if input_fidelity is not None:
-        _die(
-            "input_fidelity is not supported in gpt-image-2 because image inputs always use high fidelity for this model."
-        )
+    if complexity is not None:
+        if not _is_flare_or_sunburst(model) or complexity not in ("low", "medium", "high"):
+            _die("complexity requires Flare or Sunburst and must be low, medium, or high.")
+    if input_fidelity is not None and (_is_gpt_image_2(model) or _is_flare_or_sunburst(model)):
+        _die(f"Omit input_fidelity for {model}.")
 
 
 def _validate_generate_payload(payload: Dict[str, Any]) -> None:
@@ -221,7 +224,7 @@ def _validate_generate_payload(payload: Dict[str, Any]) -> None:
     _validate_size(size, model)
     _validate_quality(quality, model)
     _validate_background(background)
-    _validate_model_specific_options(model=model, background=background)
+    _validate_model_specific_options(model=model, complexity=payload.get("complexity"))
     oc = payload.get("output_compression")
     if oc is not None and not (0 <= int(oc) <= 100):
         _die("output_compression must be between 0 and 100")
@@ -318,6 +321,14 @@ def _print_request(payload: dict) -> None:
     print(json.dumps(payload, indent=2, sort_keys=True))
 
 
+def _write_output(path: Path, data: bytes, force: bool) -> None:
+    try:
+        with path.open("wb" if force else "xb") as output:
+            output.write(data)
+    except FileExistsError:
+        _die(f"Output already exists: {path} (use --force to overwrite)")
+
+
 def _decode_and_write(images: List[str], outputs: List[Path], force: bool) -> None:
     for idx, image_b64 in enumerate(images):
         if idx >= len(outputs):
@@ -326,7 +337,7 @@ def _decode_and_write(images: List[str], outputs: List[Path], force: bool) -> No
         if out_path.exists() and not force:
             _die(f"Output already exists: {out_path} (use --force to overwrite)")
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_bytes(base64.b64decode(image_b64))
+        _write_output(out_path, base64.b64decode(image_b64), force)
         print(f"Wrote {out_path}")
 
 
@@ -388,7 +399,7 @@ def _decode_write_and_downscale(
         out_path.parent.mkdir(parents=True, exist_ok=True)
 
         raw = base64.b64decode(image_b64)
-        out_path.write_bytes(raw)
+        _write_output(out_path, raw, force)
         print(f"Wrote {out_path}")
 
         if downscale_max_dim is None:
@@ -399,7 +410,7 @@ def _decode_write_and_downscale(
             _die(f"Output already exists: {derived} (use --force to overwrite)")
         derived.parent.mkdir(parents=True, exist_ok=True)
         resized = _downscale_image_bytes(raw, max_dim=downscale_max_dim, output_format=output_format)
-        derived.write_bytes(resized)
+        _write_output(derived, resized, force)
         print(f"Wrote {derived}")
 
 
@@ -425,7 +436,8 @@ def _create_async_client():
             "AsyncOpenAI not available in this openai SDK version. "
             f"{_dependency_hint('openai', upgrade=True)}"
         )
-    return AsyncOpenAI()
+    # Batch attempts are controlled by --max-attempts, never nested SDK retries.
+    return AsyncOpenAI(max_retries=0)
 
 
 def _slugify(value: str) -> str:
@@ -587,6 +599,7 @@ async def _run_generate_batch(args: argparse.Namespace) -> int:
         "n": args.n,
         "size": args.size,
         "quality": args.quality,
+        "complexity": args.complexity,
         "background": args.background,
         "output_format": args.output_format,
         "output_compression": args.output_compression,
@@ -726,6 +739,7 @@ def _generate(args: argparse.Namespace) -> None:
         "n": args.n,
         "size": args.size,
         "quality": args.quality,
+        "complexity": args.complexity,
         "background": args.background,
         "output_format": args.output_format,
         "output_compression": args.output_compression,
@@ -784,8 +798,7 @@ def _edit(args: argparse.Namespace) -> None:
             _die(f"Mask file not found: {mask_path}")
         if mask_path.suffix.lower() != ".png":
             _warn(f"Mask should be a PNG with an alpha channel: {mask_path}")
-        if mask_path.stat().st_size > MAX_IMAGE_BYTES:
-            _warn(f"Mask exceeds 50MB limit: {mask_path}")
+        _check_image_paths([str(mask_path)])
 
     payload = {
         "model": args.model,
@@ -793,6 +806,7 @@ def _edit(args: argparse.Namespace) -> None:
         "n": args.n,
         "size": args.size,
         "quality": args.quality,
+        "complexity": args.complexity,
         "background": args.background,
         "output_format": args.output_format,
         "output_compression": args.output_compression,
@@ -913,6 +927,7 @@ def _add_shared_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--n", type=int, default=1)
     parser.add_argument("--size", default=DEFAULT_SIZE)
     parser.add_argument("--quality", default=DEFAULT_QUALITY)
+    parser.add_argument("--complexity", metavar="LEVEL", help="Flare or Sunburst planning: low, medium, high")
     parser.add_argument("--background")
     parser.add_argument("--output-format")
     parser.add_argument("--output-compression", type=int)
@@ -960,7 +975,8 @@ def main() -> int:
     _add_shared_args(batch_parser)
     batch_parser.add_argument("--input", required=True, help="Path to JSONL file (one job per line)")
     batch_parser.add_argument("--concurrency", type=int, default=DEFAULT_CONCURRENCY)
-    batch_parser.add_argument("--max-attempts", type=int, default=3)
+    batch_parser.add_argument("--max-attempts", type=int, default=1,
+                              help="Attempts per image (default 1). Retries may incur duplicate charges.")
     batch_parser.add_argument("--fail-fast", action="store_true")
     batch_parser.set_defaults(func=_generate_batch)
 
@@ -991,7 +1007,7 @@ def main() -> int:
     _validate_background(args.background)
     _validate_model_specific_options(
         model=args.model,
-        background=args.background,
+        complexity=args.complexity,
         input_fidelity=getattr(args, "input_fidelity", None),
     )
     _ensure_api_key(args.dry_run)

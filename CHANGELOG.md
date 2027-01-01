@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+- Port subscription changes from `pi-codex-image-gen` 0.4.0 (monorepo `611e916`): native backgrounds, opt-in PNG Images transport, measured dimensions and alpha, catalog-aware routing, per-account queues, safer OAuth and error handling, and `codex_list_image_artifacts`.
+- Support GPT Image 2.6 Flare and Sunburst in the optional, separately billed API CLI. Subscription rendering remains backend-selected.
+
 ### Documentation
 
 - Summarize independent image credentials, absent-only legacy fallback, routing-model semantics, and separately invoked API billing.
@@ -22,7 +25,7 @@
 
 - Connect package-only upstream history at a documented selected baseline and add the upstream update procedure, preserving the OMP implementation and existing commits.
 - Sync with upstream `pi-codex-image-gen` 0.1.15 (`033515f`), including unreleased artifact work, keeping the OMP package identity, `@oh-my-pi` APIs, `~/.omp` configuration, and package version. Upstream's Pi-specific version baseline and install telemetry are not imported.
-- Use `gpt-6.2-sol` as the default Codex image-routing model. Preserve explicit tool/configuration overrides and backend-selected image rendering.
+- Default Responses routing to `gpt-6.3-astra` with low reasoning effort. Preserve explicit tool/configuration overrides and backend-selected image rendering.
 
 ### Imported upstream release history (`pi-codex-image-gen` 0.1.13–0.1.15)
 

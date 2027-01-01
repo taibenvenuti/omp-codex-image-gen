@@ -5,6 +5,7 @@ import { abortable } from "./codex-response.js";
 
 type ImageOAuth = NonNullable<ProviderConfig["oauth"]>;
 type LoginCallbacks = Parameters<ImageOAuth["login"]>[0];
+type StoredCredentials = Parameters<NonNullable<ImageOAuth["refreshToken"]>>[0];
 interface Credentials {
 	access: string;
 	refresh: string;
@@ -29,18 +30,41 @@ class ImageOAuthDeniedError extends Error {
 	constructor() { super(`Image OAuth authorization was denied. ${LOGIN_HINT}`); }
 }
 
-export function extractImageAccountId(token: string): string {
+/** The provider answered and contradicts the expected account. Never retried or stored. */
+class AccountMismatchError extends Error {}
+
+class MetadataStatusError extends Error {
+	constructor(readonly status: number) { super(); }
+}
+
+function isOpaque(token: string): boolean {
+	// Never reinterpret a malformed JWT as an opaque credential.
+	return typeof token === "string" && token.length <= MAX_TOKEN_RESPONSE_BYTES && /^[a-zA-Z0-9_~+/-]+=*$/.test(token);
+}
+
+function validatedAccountId(value: unknown): string {
+	if (typeof value !== "string" || !value || value.length > 128 || /[^a-zA-Z0-9_-]/.test(value)) throw new Error();
+	return value;
+}
+
+export function extractImageAccountId(token: string, metadata?: unknown): string {
+	if (typeof token === "string" && token.startsWith("pending:")) {
+		throw new Error("The ChatGPT account check for image login did not succeed. Your login was kept. Try again shortly. If this continues, run /login codex-images. No alternate account was used.");
+	}
 	try {
+		if (isOpaque(token)) {
+			if (metadata === token) throw new Error();
+			return validatedAccountId(metadata);
+		}
 		if (typeof token !== "string" || token.length > MAX_TOKEN_RESPONSE_BYTES
 			|| /[^a-zA-Z0-9_.-]/.test(token)) throw new Error();
 		const parts = token.split(".");
 		if (parts.length !== 3 || parts.some(part => !part)) throw new Error();
 		const payload = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8"));
 		const accountId = payload?.[AUTH_CLAIM]?.chatgpt_account_id;
-		if (typeof accountId !== "string" || accountId.length === 0 || accountId.length > 128
-			|| /[^a-zA-Z0-9_-]/.test(accountId)) throw new Error();
+		if (metadata !== undefined && metadata !== accountId) throw new Error();
 		// Routing hint only: OpenAI, not this client, authenticates the JWT.
-		return accountId;
+		return validatedAccountId(accountId);
 	} catch {
 		throw new Error(`Image OAuth token has no valid ChatGPT account ID. ${LOGIN_HINT}`);
 	}
@@ -107,45 +131,120 @@ async function startCallback(state: string): Promise<{ server: Server; code: Pro
 	}
 }
 
-async function requestTokens(body: URLSearchParams, signal?: AbortSignal): Promise<Credentials> {
+async function oauthJson(url: string, options: RequestInit, deadline: AbortSignal) {
+	const response = await abortable(fetch(url, { ...options, redirect: "error", signal: deadline }), deadline);
+	if (response.status !== 200 || Number(response.headers.get("content-length")) > MAX_TOKEN_RESPONSE_BYTES || !response.body) {
+		void response.body?.cancel().catch(() => undefined);
+		throw new MetadataStatusError(response.status);
+	}
+	const reader = response.body.getReader();
+	const blocks: Uint8Array[] = [];
+	let length = 0;
+	try {
+		while (true) {
+			const { done, value } = await abortable(reader.read(), deadline);
+			if (done) break;
+			length += value.byteLength;
+			if (length > MAX_TOKEN_RESPONSE_BYTES) throw new Error();
+			blocks.push(value);
+		}
+	} finally {
+		void reader.cancel().catch(() => undefined);
+		reader.releaseLock();
+	}
+	return JSON.parse(Buffer.concat(blocks).toString("utf8"));
+}
+
+function storedAccountId(credential: StoredCredentials): string {
+	// Older stored JWTs may lack metadata. Opaque bearers have no independent claim to fall back to.
+	const id = extractImageAccountId(credential.access, credential.accountId);
+	if (id === credential.refresh || credential.access === credential.refresh) {
+		throw new Error(`Invalid image OAuth credential. ${LOGIN_HINT}`);
+	}
+	return id;
+}
+
+type AccountHints = { account_id?: unknown; chatgpt_account_id?: unknown };
+
+function checkIdentity(source: AccountHints, accountId: string): void {
+	for (const value of [source.account_id, source.chatgpt_account_id]) {
+		if (value != null && value !== accountId) throw new AccountMismatchError();
+	}
+}
+
+type InventoryEntry = AccountHints & Record<string, unknown>;
+
+/** Deactivated or inaccessible workspaces cannot own this bearer, so they do not make the choice ambiguous. */
+function isUsable(entry: InventoryEntry): boolean {
+	return (entry.is_deactivated ?? false) === false && (entry.can_access_with_session ?? true) === true;
+}
+
+async function resolveTokenAccount(
+	tokens: AccountHints & { access_token: string; refresh_token: string }, deadline: AbortSignal, expected?: string,
+): Promise<string> {
+	const { access_token: access, refresh_token: refresh } = tokens;
+	if (access === refresh) throw new Error();
+	if (!isOpaque(access)) {
+		const id = extractImageAccountId(access, expected);
+		if (id === refresh) throw new Error();
+		checkIdentity(tokens, id);
+		return id;
+	}
+
+	const headers = { accept: "application/json", Authorization: `Bearer ${access}` };
+	const inventory = await oauthJson("https://chatgpt.com/backend-api/wham/accounts/check", { method: "GET", headers }, deadline);
+	// An unreadable or partial inventory proves nothing about the account.
+	if (!Array.isArray(inventory?.accounts) || !inventory.accounts.length
+		|| inventory.accounts.some((entry: unknown) => entry === null || typeof entry !== "object")
+		|| (inventory.inventory_complete != null && inventory.inventory_complete !== true)) throw new Error();
+	const usable = (inventory.accounts as InventoryEntry[]).filter(isUsable);
+	// Zero or several candidates are inconclusive, not proof of another account.
+	if (usable.length !== 1) throw new Error();
+	const [entry] = usable;
+	const accountId = extractImageAccountId(access, entry.id);
+	if (accountId === refresh || inventory.default_account_id !== accountId || (expected !== undefined && expected !== accountId)) throw new AccountMismatchError();
+	checkIdentity(tokens, accountId);
+	checkIdentity(inventory, accountId);
+	checkIdentity(entry, accountId);
+	// NO_CONSTRAINT means retain the original host. Never follow a server-supplied URL.
+	const origin = entry.workspace_backend_origin;
+	if ((entry.is_fedramp_compliant_workspace ?? false) !== false
+		|| (origin != null && !["NO_CONSTRAINT", "https://chatgpt.com", "https://chatgpt.com/"].includes(origin as string))) throw new Error();
+	// Scoped usage can echo the header. Check consistency, never use it to select a workspace.
+	const usage = await oauthJson("https://chatgpt.com/backend-api/wham/usage", {
+		method: "GET", headers: { ...headers, "chatgpt-account-id": accountId },
+	}, deadline);
+	if (typeof usage?.account_id !== "string" || !usage.account_id) throw new Error();
+	checkIdentity(usage, accountId);
+	return accountId;
+}
+
+async function requestTokens(body: URLSearchParams, signal?: AbortSignal, previous?: StoredCredentials): Promise<Credentials> {
 	const deadline = AbortSignal.any([...(signal ? [signal] : []), AbortSignal.timeout(TOKEN_TIMEOUT_MS)]);
 	try {
-		const response = await abortable(fetch(TOKEN_URL, {
-			method: "POST", redirect: "error", signal: deadline,
+		// Only explicit login may select a new account. Check before rotating the refresh token.
+		const expected = previous ? storedAccountId(previous) : undefined;
+		const data = await oauthJson(TOKEN_URL, {
+			method: "POST", body,
 			headers: { "content-type": "application/x-www-form-urlencoded", accept: "application/json" },
-			body,
-		}), deadline);
-		if (!response.ok) {
-			void response.body?.cancel().catch(() => undefined);
-			throw new Error();
-		}
-		if (Number(response.headers.get("content-length")) > MAX_TOKEN_RESPONSE_BYTES || !response.body) {
-			void response.body?.cancel().catch(() => undefined);
-			throw new Error();
-		}
-		const reader = response.body.getReader();
-		const blocks: Uint8Array[] = [];
-		let length = 0;
-		try {
-			while (true) {
-				const { done, value } = await abortable(reader.read(), deadline);
-				if (done) break;
-				length += value.byteLength;
-				if (length > MAX_TOKEN_RESPONSE_BYTES) throw new Error();
-				blocks.push(value);
-			}
-		} finally {
-			void reader.cancel().catch(() => undefined);
-			reader.releaseLock();
-		}
-		const data = JSON.parse(Buffer.concat(blocks).toString("utf8"));
+		}, deadline);
 		if (typeof data?.access_token !== "string" || !data.access_token
 			|| typeof data.refresh_token !== "string" || !data.refresh_token
 			|| typeof data.expires_in !== "number" || !Number.isFinite(data.expires_in) || data.expires_in <= 0) throw new Error();
 		const expires = Date.now() + data.expires_in * 1000;
 		if (!Number.isSafeInteger(expires)) throw new Error();
-		const accountId = extractImageAccountId(data.access_token);
-		return { access: data.access_token, refresh: data.refresh_token, expires, accountId };
+		const { access_token: access, refresh_token: refresh } = data;
+		if (expected !== undefined) checkIdentity(data, expected);
+		try {
+			const accountId = await resolveTokenAccount(data, deadline, expected);
+			return { access, refresh, expires, accountId };
+		} catch (error) {
+			if (!expected || error instanceof AccountMismatchError || !isOpaque(access)
+				|| access === refresh || expected === refresh || expected === access) throw error;
+			// OMP drops custom credential fields and passes raw access to tools. Mark it unusable
+			// while preserving the rotated pair and original expiry for a discovery-only retry.
+			return { access: `pending:${expires}:${access}`, refresh, expires: 0, accountId: expected };
+		}
 	} catch {
 		// Never expose token responses, refresh tokens, codes, or fetch exceptions.
 		if (signal?.aborted) throw new Error("Image OAuth was cancelled.");
@@ -208,12 +307,31 @@ export const imageAuthProvider: ProviderConfig = {
 			if (typeof credentials.refresh !== "string" || !credentials.refresh || credentials.refresh.length > MAX_TOKEN_RESPONSE_BYTES) {
 				throw new Error(`Missing image OAuth refresh token. ${LOGIN_HINT}`);
 			}
+			const pending = /^pending:(\d+):(.+)$/.exec(credentials.access);
+			if (pending) {
+				const [, expiry, access] = pending;
+				if (!isOpaque(access) || !Number.isSafeInteger(Number(expiry))) throw new Error(LOGIN_HINT);
+				const previous = { ...credentials, access };
+				const accountId = storedAccountId(previous);
+				if (Number(expiry) > Date.now() + 5 * 60_000) {
+					try {
+						await resolveTokenAccount({ access_token: access, refresh_token: credentials.refresh }, AbortSignal.timeout(TOKEN_TIMEOUT_MS), accountId);
+						return { ...previous, expires: Number(expiry) };
+					} catch (error) {
+						if (error instanceof AccountMismatchError) throw new Error(`Image OAuth account changed. ${LOGIN_HINT}`);
+						if (!(error instanceof MetadataStatusError && error.status === 401)) return credentials;
+					}
+				}
+				credentials = previous;
+			}
 			return requestTokens(new URLSearchParams({
 				grant_type: "refresh_token", client_id: CLIENT_ID, refresh_token: credentials.refresh,
-			}));
+			}), undefined, credentials);
 		},
 		getApiKey(credentials) {
-			extractImageAccountId(credentials.access);
+			// Throwing before OMP persists a refresh would discard the only valid refresh token.
+			if (credentials.access?.startsWith("pending:")) return "";
+			storedAccountId(credentials);
 			return credentials.access;
 		},
 	},

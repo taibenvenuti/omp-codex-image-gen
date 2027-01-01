@@ -21,22 +21,26 @@ test("project config is merged only for trusted projects", async (t) => {
     save: "global",
     saveDir: "/global/output",
     model: "global-model",
+    transport: "responses",
   });
   await writeJson(join(cwd, ".omp", "extensions", "codex-image-gen.json"), {
     save: "custom",
     saveDir: "/project/output",
     model: "project-model",
+    transport: "images",
   });
 
   assert.deepEqual(loadConfig(cwd, true, agentDir), {
     save: "custom",
     saveDir: "/project/output",
     model: "project-model",
+    transport: "images",
   });
   assert.deepEqual(loadConfig(cwd, false, agentDir), {
     save: "global",
     saveDir: "/global/output",
     model: "global-model",
+    transport: "responses",
   });
 });
 
